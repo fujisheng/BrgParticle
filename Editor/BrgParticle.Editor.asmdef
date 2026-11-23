@@ -1,0 +1,17 @@
+{
+  "name": "BrgParticle.Editor",
+  "rootNamespace": "BrgParticle.Editor",
+  "references": [
+    "BrgParticle.Runtime",
+    "Unity.Mathematics",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime",
+    "Unity.RenderPipelines.Universal.Editor",
+    "Unity.Entities",
+    "Unity.Entities.Hybrid",
+    "Unity.Collections"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ]
+}

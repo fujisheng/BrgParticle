@@ -1,0 +1,14 @@
+{
+  "name": "BrgParticle.Runtime",
+  "rootNamespace": "BrgParticle",
+  "references": [
+    "Unity.Burst",
+    "Unity.Collections",
+    "Unity.Entities",
+    "Unity.Mathematics",
+    "Unity.Transforms",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "allowUnsafeCode": true
+}

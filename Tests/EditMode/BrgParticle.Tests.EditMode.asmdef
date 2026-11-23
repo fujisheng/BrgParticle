@@ -1,0 +1,17 @@
+{
+  "name": "BrgParticle.Tests.EditMode",
+  "rootNamespace": "BrgParticle.Tests",
+  "references": [
+    "BrgParticle.Runtime",
+    "BrgParticle.Editor",
+    "Unity.Collections",
+    "Unity.Entities",
+    "Unity.Mathematics"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

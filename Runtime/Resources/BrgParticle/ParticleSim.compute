@@ -1,0 +1,625 @@
+#pragma kernel Init
+#pragma kernel BeginTick
+#pragma kernel Integrate
+#pragma kernel PrepareSpawn
+#pragma kernel Spawn
+#pragma kernel SpawnEvents
+#pragma kernel FinishSpawn
+#pragma kernel ResetEvents
+#pragma kernel Step
+#pragma kernel Pack
+#pragma kernel ResetView
+#pragma kernel Cull
+
+#include "ParticleGpuData.hlsl"
+
+struct Link { uint target, generation, count, eventType; };
+struct SpawnEvent { float4 positionDepth; uint target, generation, count, seed; };
+
+StructuredBuffer<Link> _Links;
+StructuredBuffer<SpawnEvent> _EventRead;
+StructuredBuffer<uint> _EventReadCount;
+RWStructuredBuffer<SpawnEvent> _EventWrite;
+RWStructuredBuffer<uint> _EventWriteCount;
+uint _EventCapacity, _MaxDepth;
+
+RWStructuredBuffer<Particle> _State;
+StructuredBuffer<Emitter> _Emitters;
+StructuredBuffer<Emission> _Commands;
+StructuredBuffer<Curve> _Curves;
+// _Counters:
+//   [0] = freeCount (stack top of _Free)
+//   [1] = aliveInCount
+//   [2] = aliveOutCount
+//   [3] = droppedCount
+//   [4] = freeSnapshot (at start of Spawn phase)
+//   [5] = freeConsumed (incremented during Spawn/SpawnEvents)
+RWStructuredBuffer<uint> _Free, _Counters, _EmitterCounts;
+StructuredBuffer<uint> _AliveIn;
+RWStructuredBuffer<uint> _AliveOut;
+RWByteAddressBuffer _DispatchArgs; // offset 0: Integrate args (3 uints), offset 16: Active args (3 uints)
+RWByteAddressBuffer _RenderData, _Args, _Visible;
+
+uint _Capacity, _EmitterCapacity, _Requested, _CommandCount, _GroupCount, _ArgsStride, _DisableFrustumRejection, _VisibleStride;
+uint _TrailGroupMask, _NeedEmitterCounts;
+float _DeltaTime;
+float4 _Planes[6];
+
+uint Hash(uint v)
+{
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16);
+}
+
+float Random(inout uint seed)
+{
+    seed = Hash(seed + 0x9e3779b9u);
+    return (seed >> 8) * (1.0 / 16777216.0);
+}
+
+float3 Direction(float height, float azimuth)
+{
+    float radius = sqrt(saturate(1.0 - height * height));
+    return float3(cos(azimuth) * radius, height, sin(azimuth) * radius);
+}
+
+float3 TransformVector(Emitter e, float3 v)
+{
+    return e.axisX.xyz * v.x + e.axisY.xyz * v.y + e.axisZ.xyz * v.z;
+}
+
+Curve Evaluate(Emitter e, float normalized)
+{
+    uint first = (uint)e.options.z;
+    float frame = saturate(normalized) * 63.0;
+    uint index = (uint)frame;
+    Curve a = _Curves[first + index];
+    Curve b = _Curves[first + min(index + 1u, 63u)];
+    float t = frac(frame);
+    a.color = lerp(a.color, b.color, t);
+    a.size = lerp(a.size, b.size, t);
+    a.speed = lerp(a.speed, b.speed, t);
+    a.angle = lerp(a.angle, b.angle, t);
+    return a;
+}
+
+float3 SafeNormal(float3 direction, float3 backup)
+{
+    float lengthSquared = dot(direction, direction);
+    return lengthSquared > 1e-10 ? direction * rsqrt(lengthSquared) : backup;
+}
+
+bool Collide(Emitter e, float3 previous, inout float3 position, inout float3 velocity)
+{
+    float3 delta = position - e.collisionCenter.xyz;
+    float3 normal;
+    switch ((int)e.collisionSize.w)
+    {
+        case 1:
+        {
+            normal = SafeNormal(e.collisionSize.xyz, float3(0, 1, 0));
+            float depth = dot(delta, normal);
+            if (depth >= 0 || dot(previous - e.collisionCenter.xyz, normal) < 0) return false;
+            position -= normal * depth;
+            break;
+        }
+        case 2:
+        {
+            float radius = max(0.001, abs(e.collisionSize.x));
+            if (dot(delta, delta) >= radius * radius) return false;
+            normal = SafeNormal(delta, float3(0, 1, 0));
+            position = e.collisionCenter.xyz + normal * radius;
+            break;
+        }
+        case 3:
+        {
+            float3 face = max(0.001, abs(e.collisionSize.xyz) * 0.5) - abs(delta);
+            if (any(face < 0)) return false;
+            uint axis = face.x <= min(face.y, face.z) ? 0 : face.y <= face.z ? 1 : 2;
+            float3 outward = step(0, delta) * 2.0 - 1.0;
+            normal = axis == 0 ? float3(outward.x, 0, 0) :
+                axis == 1 ? float3(0, outward.y, 0) : float3(0, 0, outward.z);
+            position += normal * (axis == 0 ? face.x : axis == 1 ? face.y : face.z);
+            break;
+        }
+        default: return false;
+    }
+    velocity -= (1.0 + saturate(e.collisionCenter.w)) * min(0.0, dot(velocity, normal)) * normal;
+    velocity *= (1.0 - saturate(e.collisionExtra.x));
+    return true;
+}
+
+void AppendEvent(SpawnEvent e)
+{
+    uint index;
+    InterlockedAdd(_EventWriteCount[0], 1, index);
+    if (index < _EventCapacity)
+        _EventWrite[index] = e;
+}
+
+void EmitLinks(Particle particle, Emitter e, uint kind)
+{
+    uint depth = (uint)particle.appearance.w + 1;
+    if (depth > _MaxDepth) return;
+    uint count = (uint)e.appearance.z;
+    for (uint i = 0; i < count; i++)
+    {
+        Link link = _Links[(particle.emitter - 1) * 8 + i];
+        if (link.eventType != kind) continue;
+        SpawnEvent request;
+        request.positionDepth = float4(ParticleToWorld(e, particle.positionAge.xyz), depth);
+        request.target = link.target;
+        request.generation = link.generation;
+        request.count = link.count;
+        request.seed = Hash(particle.seed + i + kind * 31);
+        AppendEvent(request);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void ResetEvents(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x == 0) _EventWriteCount[0] = 0;
+}
+
+[numthreads(64, 1, 1)]
+void Init(uint3 tid : SV_DispatchThreadID)
+{
+    uint id = tid.x;
+    if (id < _Capacity)
+    {
+        _State[id] = (Particle)0;
+        _Free[id] = id;
+    }
+    if (id == 0)
+    {
+        _Counters[0] = _Capacity;
+        _Counters[1] = 0;
+        _Counters[2] = 0;
+        _Counters[3] = 0;
+        _Counters[4] = _Capacity;
+        _Counters[5] = 0;
+        _DispatchArgs.Store3(0, uint3(0, 1, 1));
+        _DispatchArgs.Store3(16, uint3(0, 1, 1));
+    }
+}
+
+[numthreads(64, 1, 1)]
+void BeginTick(uint3 tid : SV_DispatchThreadID)
+{
+    uint id = tid.x;
+    if (_NeedEmitterCounts != 0u && id < _EmitterCapacity)
+        _EmitterCounts[id] = 0;
+    if (id == 0)
+    {
+        uint aliveIn = _Counters[2];
+        _Counters[1] = aliveIn;
+        _Counters[2] = 0;
+        _Counters[5] = 0;
+        _DispatchArgs.Store3(0, uint3((aliveIn + 63u) / 64u, 1, 1));
+    }
+}
+
+groupshared uint gsAliveCount, gsAliveBase, gsDeadCount, gsDeadBase;
+
+[numthreads(64, 1, 1)]
+void Integrate(uint3 tid : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local == 0)
+    {
+        gsAliveCount = 0;
+        gsDeadCount = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint idx = tid.x;
+    bool inRange = idx < _Counters[1];
+    uint slot = inRange ? _AliveIn[idx] : 0;
+    bool keepAlive = false;
+    bool pushDead = false;
+    uint localOffset = 0;
+
+    if (inRange)
+    {
+        Particle p = _State[slot];
+        if (p.emitter != 0)
+        {
+            Emitter e = _Emitters[p.emitter - 1];
+            if (e.generation == p.generation && (_DeltaTime == 0 || p.positionAge.w + 1e-6 < p.velocityLife.w))
+            {
+                if (_NeedEmitterCounts != 0u)
+                    InterlockedAdd(_EmitterCounts[p.emitter - 1], 1);
+                InterlockedAdd(gsAliveCount, 1, localOffset);
+                keepAlive = true;
+            }
+            else
+            {
+                if (e.generation == p.generation)
+                    EmitLinks(p, e, 1u);
+                p.emitter = 0;
+                _State[slot] = p;
+                InterlockedAdd(gsDeadCount, 1, localOffset);
+                pushDead = true;
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0)
+    {
+        if (gsAliveCount > 0)
+            InterlockedAdd(_Counters[2], gsAliveCount, gsAliveBase);
+        if (gsDeadCount > 0)
+            InterlockedAdd(_Counters[0], gsDeadCount, gsDeadBase);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (keepAlive)
+        _AliveOut[gsAliveBase + localOffset] = slot;
+    else if (pushDead)
+        _Free[gsDeadBase + localOffset] = slot;
+}
+
+[numthreads(1, 1, 1)]
+void PrepareSpawn(uint3 tid : SV_DispatchThreadID)
+{
+    _Counters[4] = _Counters[0];
+    _Counters[5] = 0;
+}
+
+Particle CreateParticle(Emitter e, uint target, uint seed, float4 positionDepth)
+{
+    float3 origin = 0;
+    float3 direction = float3(0, 1, 0);
+    int shapeType = (int)e.shape.w;
+    if (shapeType == 1) // Box
+    {
+        origin = (float3(Random(seed), Random(seed), Random(seed)) - 0.5) * e.shape.xyz;
+    }
+    else if (shapeType == 2) // Sphere
+    {
+        direction = Direction(2.0 * Random(seed) - 1.0, 6.2831853 * Random(seed));
+        origin = direction * pow(max(0.0, Random(seed)), 0.33333333) * e.shape.xyz * 0.5;
+    }
+    else if (shapeType == 3) // Cone
+    {
+        float phi = 6.2831853 * Random(seed);
+        float cosTheta = lerp(e.options.w, 1.0, Random(seed));
+        direction = Direction(cosTheta, phi);
+        if (e.shapeExtra.x > 0.0 || e.shapeExtra.y > 0.0)
+        {
+            float r = sqrt(Random(seed)) * e.shapeExtra.x;
+            float h = Random(seed) * e.shapeExtra.y;
+            float2 disk = float2(cos(phi), sin(phi)) * r;
+            origin = float3(disk.x, 0.0, disk.y) + direction * h;
+        }
+    }
+    else if (shapeType == 5) // Hemisphere
+    {
+        direction = Direction(Random(seed), 6.2831853 * Random(seed));
+        origin = direction * pow(max(0.0, Random(seed)), 0.33333333) * e.shape.xyz * 0.5;
+    }
+    else if (shapeType == 6) // Circle
+    {
+        float phi = Random(seed) * (e.shapeExtra.w > 0 ? e.shapeExtra.w : 6.2831853);
+        float r = sqrt(Random(seed)) * max(0.001, e.shapeExtra.x > 0 ? e.shapeExtra.x : e.shape.x * 0.5);
+        direction = float3(cos(phi), 0, sin(phi));
+        origin = direction * r;
+    }
+    else if (shapeType == 7) // Edge
+    {
+        origin = float3((Random(seed) - 0.5) * e.shape.x, 0, 0);
+        direction = float3(0, 1, 0);
+    }
+    else if (shapeType == 8) // Donut
+    {
+        float major = max(0.001, e.shapeExtra.x > 0 ? e.shapeExtra.x : e.shape.x * 0.5);
+        float minor = e.shapeExtra.z;
+        float u = Random(seed) * (e.shapeExtra.w > 0 ? e.shapeExtra.w : 6.2831853);
+        float v = Random(seed) * 6.2831853;
+        float tubeR = sqrt(Random(seed)) * minor;
+        float3 radial = float3(cos(u), 0, sin(u));
+        float3 tubeDir = radial * cos(v) + float3(0, sin(v), 0);
+        origin = radial * major + tubeDir * tubeR;
+        direction = SafeNormal(tubeDir, float3(0, 1, 0));
+    }
+
+    Particle p = (Particle)0;
+    p.positionAge = float4(positionDepth.xyz + TransformVector(e, origin), 0);
+    p.velocityLife = float4(TransformVector(e, direction) * lerp(e.lifetimeSpeed.z, e.lifetimeSpeed.w, Random(seed)),
+        lerp(e.lifetimeSpeed.x, e.lifetimeSpeed.y, Random(seed)));
+    p.appearance = float4(lerp(e.sizeAngle.x, e.sizeAngle.y, Random(seed)),
+        lerp(e.sizeAngle.z, e.sizeAngle.w, Random(seed)), Random(seed), positionDepth.w);
+    p.emitter = target + 1;
+    p.generation = e.generation;
+    p.seed = seed;
+    return p;
+}
+
+groupshared uint gsSpawnCount, gsSpawnBase;
+
+[numthreads(64, 1, 1)]
+void Spawn(uint3 tid : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local == 0) gsSpawnCount = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint id = tid.x;
+    bool spawned = false;
+    uint slot = 0;
+    uint localOffset = 0;
+
+    if (id < _Requested)
+    {
+        uint lo = 0;
+        uint hi = _CommandCount;
+        while (lo + 1 < hi)
+        {
+            uint middle = (lo + hi) >> 1;
+            if (_Commands[middle].first > id) hi = middle;
+            else lo = middle;
+        }
+        Emission command = _Commands[lo];
+        Emitter e = _Emitters[command.emitter];
+        if (e.generation == command.generation)
+        {
+            uint before;
+            InterlockedAdd(_EmitterCounts[command.emitter], 1, before);
+            if (before < e.maxParticles)
+            {
+                uint popIdx;
+                InterlockedAdd(_Counters[5], 1, popIdx);
+                uint freeAvail = _Counters[4];
+                if (popIdx < freeAvail)
+                {
+                    slot = _Free[freeAvail - 1u - popIdx];
+                    uint seed = Hash(command.seed + (command.sequence + id - command.first) * 0x9e3779b9u);
+                    Particle p = CreateParticle(e, command.emitter, seed, float4(e.origin.xyz, 0));
+                    _State[slot] = p;
+                    EmitLinks(p, e, 0u);
+                    InterlockedAdd(gsSpawnCount, 1, localOffset);
+                    spawned = true;
+                }
+                else
+                {
+                    InterlockedAdd(_Counters[3], 1);
+                }
+            }
+            else
+            {
+                InterlockedAdd(_Counters[3], 1);
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0 && gsSpawnCount > 0)
+        InterlockedAdd(_Counters[2], gsSpawnCount, gsSpawnBase);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (spawned)
+        _AliveOut[gsSpawnBase + localOffset] = slot;
+}
+
+[numthreads(64, 1, 1)]
+void SpawnEvents(uint3 tid : SV_DispatchThreadID)
+{
+    uint id = tid.x;
+    if (id >= min(_EventReadCount[0], _EventCapacity)) return;
+    SpawnEvent eventValue = _EventRead[id];
+    Emitter e = _Emitters[eventValue.target];
+    if (e.generation != eventValue.generation) return;
+    if (e.options.x == 0)
+    {
+        AppendEvent(eventValue);
+        return;
+    }
+    uint spawnCount = min(eventValue.count, e.maxParticles);
+    uint freeAvail = _Counters[4];
+    for (uint i = 0; i < spawnCount; i++)
+    {
+        uint previous;
+        InterlockedAdd(_EmitterCounts[eventValue.target], 1, previous);
+        if (previous >= e.maxParticles)
+        {
+            InterlockedAdd(_Counters[3], spawnCount - i);
+            break;
+        }
+        uint popIdx;
+        InterlockedAdd(_Counters[5], 1, popIdx);
+        if (popIdx >= freeAvail)
+        {
+            InterlockedAdd(_Counters[3], spawnCount - i);
+            break;
+        }
+        uint slot = _Free[freeAvail - 1u - popIdx];
+        Particle p = CreateParticle(e, eventValue.target, Hash(eventValue.seed + i), eventValue.positionDepth);
+        _State[slot] = p;
+        EmitLinks(p, e, 0u);
+        uint aliveOffset;
+        InterlockedAdd(_Counters[2], 1, aliveOffset);
+        _AliveOut[aliveOffset] = slot;
+    }
+}
+
+[numthreads(1, 1, 1)]
+void FinishSpawn(uint3 tid : SV_DispatchThreadID)
+{
+    uint taken = min(_Counters[4], _Counters[5]);
+    _Counters[0] = _Counters[4] - taken;
+    uint alive = _Counters[2];
+    _DispatchArgs.Store3(16, uint3((alive + 63u) / 64u, 1, 1));
+}
+
+[numthreads(64, 1, 1)]
+void Step(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx >= _Counters[2]) return;
+    uint slot = _AliveOut[idx];
+    Particle p = _State[slot];
+    if (p.emitter == 0) return;
+    Emitter e = _Emitters[p.emitter - 1];
+    if (e.generation != p.generation) return;
+    float dt = e.options.x * _DeltaTime;
+    if (dt > 0)
+    {
+        if ((e.flags & 1u) != 0u)
+        {
+            p.positionAge.w += dt;
+            _State[slot] = p;
+            return;
+        }
+        float age01 = p.positionAge.w / p.velocityLife.w;
+        Curve c;
+        if ((e.flags & 4u) != 0u)
+            c = _Curves[(uint)e.options.z];
+        else
+            c = Evaluate(e, age01);
+        float3 acceleration = e.forceNoise.xyz;
+        if (e.forceNoise.w > 0)
+            acceleration += EvaluateNoise3D(p.positionAge.xyz, p.positionAge.w + p.appearance.z * 17.0, e.noiseParams) * e.forceNoise.w;
+        float drag = e.options.y > 0.0 ? exp(-dt * e.options.y) : 1.0;
+        float3 velocity = (p.velocityLife.xyz + acceleration * dt) * drag;
+        float3 next = p.positionAge.xyz + velocity * max(0.0, c.speed) * dt;
+        bool collided = (int)e.collisionSize.w != 0 && Collide(e, p.positionAge.xyz, next, velocity);
+        p.positionAge.xyz = next;
+        p.positionAge.w += dt;
+        if (collided)
+        {
+            if (e.collisionExtra.z > 0.5)
+                p.positionAge.w = p.velocityLife.w;
+            else if (e.collisionExtra.y > 0)
+                p.positionAge.w += p.velocityLife.w * e.collisionExtra.y;
+        }
+        if (e.collisionExtra.w > 0.5)
+            p.appearance.y += c.angle * dt;
+        p.velocityLife.xyz = velocity;
+        _State[slot] = p;
+        if (collided) EmitLinks(p, e, 2u);
+    }
+}
+
+void WriteColumnF4(uint id, uint column, float4 value)
+{
+    _RenderData.Store4(64 + (column * _Capacity + id) * 16, asuint(value));
+}
+
+void WriteColumnU4(uint id, uint column, uint4 value)
+{
+    _RenderData.Store4(64 + (column * _Capacity + id) * 16, value);
+}
+
+[numthreads(64, 1, 1)]
+void Pack(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    if (idx >= _Counters[2]) return;
+    uint id = _AliveIn[idx];
+    Particle p = _State[id];
+    if (p.emitter == 0) return;
+    Emitter e = _Emitters[p.emitter - 1];
+    if (e.generation != p.generation) return;
+    float time = saturate(p.positionAge.w / p.velocityLife.w);
+    Curve c;
+    if ((e.flags & 4u) != 0u)
+        c = _Curves[(uint)e.options.z];
+    else
+        c = Evaluate(e, time);
+    float size = p.appearance.x * max(0.0, c.size) * e.worldOrigin.w;
+    float angle = e.collisionExtra.w > 0.5 ? p.appearance.y : (p.appearance.y + c.angle);
+    float totalTiles = max(1.0, e.flipbookParams.x);
+    float frame = (totalTiles > 1.5)
+        ? frac(lerp(e.flipbookParams.z, e.flipbookParams.w, p.appearance.z) + time * e.flipbookParams.y) * (totalTiles - 1.0)
+        : 0.0;
+
+    WriteColumnF4(id, 0, float4(ParticleToWorld(e, p.positionAge.xyz), size));
+    WriteColumnU4(id, 1, PackCompactParticleGpu(c.color * e.tint, angle, time, frame, p.appearance.z));
+
+    if (e.geometry == 2u) // VelocityBillboard
+        WriteColumnF4(id, 2, float4(ParticleToWorldVector(e, p.velocityLife.xyz), e.appearance.x));
+    else if (e.geometry == 3u) // Mesh
+        WriteColumnF4(id, 2, ParticleMultiplyRotations(e.worldRotation, float4(0, 0, sin(angle * 0.5), cos(angle * 0.5))));
+    else if (e.geometry == 1u) // AxialBillboard
+        WriteColumnF4(id, 2, e.billboardAxis);
+}
+
+[numthreads(64, 1, 1)]
+void ResetView(uint3 tid : SV_DispatchThreadID)
+{
+    uint id = tid.x;
+    if (id >= _GroupCount) return;
+    _Args.Store(id * _ArgsStride + 4, 0);
+    if ((_TrailGroupMask & (1u << id)) != 0)
+        _Args.Store(id * _ArgsStride, 0);
+}
+
+#define MAX_PARTICLE_GROUPS 32
+groupshared uint gsGroupCounts[MAX_PARTICLE_GROUPS];
+groupshared uint gsGroupBases[MAX_PARTICLE_GROUPS];
+
+[numthreads(64, 1, 1)]
+void Cull(uint3 tid : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local < MAX_PARTICLE_GROUPS)
+        gsGroupCounts[local] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint idx = tid.x;
+    bool visible = false;
+    uint id = 0;
+    uint group = 0;
+    uint localOffset = 0;
+
+    if (idx < _Counters[2])
+    {
+        id = _AliveIn[idx];
+        Particle p = _State[id];
+        if (p.emitter != 0)
+        {
+            Emitter e = _Emitters[p.emitter - 1];
+            if (e.generation == p.generation && e.group < _GroupCount && e.group < MAX_PARTICLE_GROUPS)
+            {
+                float4 position = asfloat(_RenderData.Load4(64 + id * 16));
+                if (position.w > 0)
+                {
+                    float radius = position.w * 1.42;
+                    if (e.geometry == 2u) radius += length(ParticleToWorldVector(e, p.velocityLife.xyz)) * e.appearance.x * 0.5;
+                    else if (e.geometry == 3u) radius = position.w * e.appearance.x;
+                    visible = true;
+                    if (_DisableFrustumRejection == 0)
+                    {
+                        for (uint plane = 0; plane < 6; plane++)
+                        {
+                            if (dot(_Planes[plane].xyz, position.xyz) + _Planes[plane].w < -radius)
+                            {
+                                visible = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (visible)
+                    {
+                        group = e.group;
+                        InterlockedAdd(gsGroupCounts[group], 1, localOffset);
+                    }
+                }
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (local < _GroupCount && local < MAX_PARTICLE_GROUPS && gsGroupCounts[local] != 0)
+    {
+        uint baseInstance;
+        _Args.InterlockedAdd(local * _ArgsStride + 4, gsGroupCounts[local], baseInstance);
+        gsGroupBases[local] = baseInstance;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (visible)
+        _Visible.Store((group * _VisibleStride + gsGroupBases[group] + localOffset) * 4, id);
+}

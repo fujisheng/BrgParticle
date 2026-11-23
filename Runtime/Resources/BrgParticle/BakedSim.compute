@@ -1,0 +1,191 @@
+#pragma kernel ExpandBaked
+#pragma kernel ResetBakedView
+#pragma kernel CullBaked
+
+struct QuantizedSample
+{
+    uint posXY;      // low16 = normX, high16 = normY in [0..65535]
+    uint posZSize;   // low16 = normZ, high16 = f16(size)
+    uint colorRG;    // half2(r, g)
+    uint colorBA;    // half2(b, a)
+    uint rotAge;     // half2(rotZ, age01)
+    int  nextIndex;  // flat index into _ClipSamples for frame+1, or -1
+};
+
+struct BakedInstance
+{
+    float4   matRow0;
+    float4   matRow1;
+    float4   matRow2;
+    float4   tint;
+    float4   boundsMinScale; // xyz = clip bounds min, w = maxAxisScale
+    float4   boundsSpanBlend;// xyz = clip bounds size, w = frame blend [0..1]
+    uint     frameStart;
+    uint     sampleCount;
+    uint     outOffset;
+    uint     groupIndex;
+};
+
+StructuredBuffer<QuantizedSample> _ClipSamples;
+StructuredBuffer<BakedInstance>   _Instances;
+RWByteAddressBuffer               _RenderData; // Col0=_ParticlePosSize (float4), Col1=_ParticlePacked (uint4)
+RWStructuredBuffer<uint>          _GroupIds;
+RWByteAddressBuffer               _Args;
+RWByteAddressBuffer               _Visible;
+
+uint   _InstanceCount;
+uint   _TotalParticles;
+uint   _Capacity;
+uint   _GroupCount;
+uint   _ArgsStride;
+uint   _VisibleStride;
+uint   _DisableFrustumRejection;
+float4 _Planes[6];
+
+float3 DecodePos(QuantizedSample s, float3 bMin, float3 bSpan)
+{
+    float nx = (float)(s.posXY & 0xFFFFu) * (1.0 / 65535.0);
+    float ny = (float)(s.posXY >> 16) * (1.0 / 65535.0);
+    float nz = (float)(s.posZSize & 0xFFFFu) * (1.0 / 65535.0);
+    return bMin + float3(nx, ny, nz) * bSpan;
+}
+
+float DecodeSize(QuantizedSample s)
+{
+    return f16tof32(s.posZSize >> 16);
+}
+
+float4 DecodeColor(QuantizedSample s)
+{
+    return float4(
+        f16tof32(s.colorRG & 0xFFFFu), f16tof32(s.colorRG >> 16),
+        f16tof32(s.colorBA & 0xFFFFu), f16tof32(s.colorBA >> 16));
+}
+
+float2 DecodeRotAge(QuantizedSample s)
+{
+    return float2(f16tof32(s.rotAge & 0xFFFFu), f16tof32(s.rotAge >> 16));
+}
+
+uint PackH2(float a, float b)
+{
+    return (f32tof16(a) & 0xFFFFu) | (f32tof16(b) << 16);
+}
+
+[numthreads(64, 1, 1)]
+void ExpandBaked(uint3 tid : SV_DispatchThreadID)
+{
+    uint id = tid.x;
+    if (id >= _TotalParticles) return;
+
+    // Binary search instance owning flat output index 'id'
+    uint lo = 0;
+    uint hi = _InstanceCount;
+    while (lo + 1 < hi)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (_Instances[mid].outOffset > id) hi = mid;
+        else lo = mid;
+    }
+
+    BakedInstance inst = _Instances[lo];
+    uint localIdx = id - inst.outOffset;
+    if (localIdx >= inst.sampleCount) return;
+
+    QuantizedSample a = _ClipSamples[inst.frameStart + localIdx];
+    float3 bMin  = inst.boundsMinScale.xyz;
+    float3 bSpan = inst.boundsSpanBlend.xyz;
+    float  blend = inst.boundsSpanBlend.w;
+
+    float3 localPos = DecodePos(a, bMin, bSpan);
+    float  size     = DecodeSize(a);
+    float4 color    = DecodeColor(a);
+    float2 rotAge   = DecodeRotAge(a);
+
+    if (a.nextIndex >= 0 && blend > 0.0)
+    {
+        QuantizedSample b = _ClipSamples[(uint)a.nextIndex];
+        localPos = lerp(localPos, DecodePos(b, bMin, bSpan), blend);
+        size     = lerp(size, DecodeSize(b), blend);
+        color    = lerp(color, DecodeColor(b), blend);
+        rotAge   = lerp(rotAge, DecodeRotAge(b), blend);
+    }
+
+    float4 lp4 = float4(localPos, 1.0);
+    float3 worldPos = float3(dot(inst.matRow0, lp4), dot(inst.matRow1, lp4), dot(inst.matRow2, lp4));
+    float  worldSize = size * inst.boundsMinScale.w;
+    float4 finalColor = color * inst.tint;
+
+    _RenderData.Store4(64u + id * 16u, asuint(float4(worldPos, worldSize)));
+    uint4 packed = uint4(
+        PackH2(finalColor.r, finalColor.g),
+        PackH2(finalColor.b, finalColor.a),
+        PackH2(rotAge.x, rotAge.y),
+        0u);
+    _RenderData.Store4(64u + (_Capacity + id) * 16u, packed);
+    _GroupIds[id] = inst.groupIndex;
+}
+
+[numthreads(64, 1, 1)]
+void ResetBakedView(uint3 tid : SV_DispatchThreadID)
+{
+    uint g = tid.x;
+    if (g < _GroupCount)
+        _Args.Store(g * _ArgsStride + 4u, 0u);
+}
+
+#define MAX_BAKED_GROUPS 16
+groupshared uint gsCounts[MAX_BAKED_GROUPS];
+groupshared uint gsBases[MAX_BAKED_GROUPS];
+
+[numthreads(64, 1, 1)]
+void CullBaked(uint3 tid : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local < MAX_BAKED_GROUPS)
+        gsCounts[local] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint id = tid.x;
+    bool visible = false;
+    uint group = 0u;
+    uint localOffset = 0u;
+
+    if (id < _TotalParticles)
+    {
+        group = _GroupIds[id];
+        if (group < _GroupCount && group < MAX_BAKED_GROUPS)
+        {
+            float4 posSize = asfloat(_RenderData.Load4(64u + id * 16u));
+            if (posSize.w > 0.0)
+            {
+                float radius = posSize.w * 1.42;
+                visible = true;
+                if (_DisableFrustumRejection == 0u)
+                {
+                    for (uint p = 0u; p < 6u; p++)
+                    {
+                        if (dot(_Planes[p].xyz, posSize.xyz) + _Planes[p].w < -radius)
+                        {
+                            visible = false;
+                            break;
+                        }
+                    }
+                }
+                if (visible)
+                    InterlockedAdd(gsCounts[group], 1u, localOffset);
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (local < _GroupCount && local < MAX_BAKED_GROUPS && gsCounts[local] != 0u)
+    {
+        uint baseIdx;
+        _Args.InterlockedAdd(local * _ArgsStride + 4u, gsCounts[local], baseIdx);
+        gsBases[local] = baseIdx;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (visible)
+        _Visible.Store((group * _VisibleStride + gsBases[group] + localOffset) * 4u, id);
+}

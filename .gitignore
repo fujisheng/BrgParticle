@@ -1,0 +1,23 @@
+# OS & editor junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+
+# IDE & Unity generated files
+# Note: Do NOT ignore .meta files or *~ (Unity UPM uses Documentation~ and Samples~).
+*.csproj
+*.sln
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+.vs/
+.vscode/
+.idea/

@@ -1,0 +1,522 @@
+#pragma kernel InitTrails
+#pragma kernel ResetTrails
+#pragma kernel ResetPackCounters
+#pragma kernel PruneTrails
+#pragma kernel AttachTrails
+#pragma kernel PrepareTrailDispatch
+#pragma kernel SampleTrails
+#pragma kernel PackTrails
+#pragma kernel CullTrails
+#include "ParticleGpuData.hlsl"
+
+#define BRG_TRAIL_VERTEX_STRIDE 28u
+
+struct Track
+{
+    uint emitter, generation, owner, first;
+    uint count, reserved1, reserved2, reserved3;
+};
+
+// Compact 32-byte TrackPoint (-33% GPU VRAM & bandwidth vs 48 B float4 layout).
+struct TrackPoint
+{
+    float4 positionTime;   // xyz = world position, w = sample time
+    uint2  colorHalf4;     // fp16 RGBA
+    float2 lengthAndBreak; // x = cumulative distance, y = break flag (0 or 1)
+};
+
+RWStructuredBuffer<Particle> _State;
+StructuredBuffer<Emitter> _Emitters;
+StructuredBuffer<Curve> _Curves;
+StructuredBuffer<uint> _AliveOut;
+StructuredBuffer<uint> _ParticleCounters;
+RWStructuredBuffer<Track> _Tracks;
+RWStructuredBuffer<TrackPoint> _Points;
+// _TrailCounters:
+//   [0] = freeTrackCount
+//   [1] = allocatedInAttach
+//   [2] = packedActiveTracks
+//   [3] = packedPoints
+//   [4] = packedSegments
+//   [5] = droppedTrailSamples
+//   [6] = activeTrackCount (compact _ActiveTracks list length!)
+RWStructuredBuffer<uint> _FreeTracks, _ActiveTracks, _TrailCounters, _TrackRunCounts;
+RWStructuredBuffer<float4> _RunBounds;
+RWByteAddressBuffer _TrailDispatchArgs, _TrailData, _Args, _Visible;
+uint _ParticleCapacity, _TrackCount, _PointsPerTrack, _RunsPerTrack, _RunCapacity;
+uint _VisibleStride, _ArgsStride, _GroupCount, _DisableFrustumRejection;
+float4 _Planes[6];
+
+uint PointIndex(uint track, uint first, uint offset)
+{
+    uint index = first + offset;
+    if (index >= _PointsPerTrack) index -= _PointsPerTrack;
+    return track * _PointsPerTrack + index;
+}
+
+void Append(uint id, inout Track track, TrackPoint sample)
+{
+    if (track.count == _PointsPerTrack)
+    {
+        track.first++;
+        if (track.first == _PointsPerTrack) track.first = 0;
+        track.count--;
+    }
+    _Points[PointIndex(id, track.first, track.count)] = sample;
+    track.count++;
+}
+
+float4 AtCurveColor(Emitter e, float time)
+{
+    uint first = (uint)e.options.z;
+    if ((e.flags & 4u) != 0u)
+        return _Curves[first].color;
+    float frame = saturate(time) * 63.0;
+    uint index = (uint)frame;
+    float4 a = _Curves[first + index].color;
+    float4 b = _Curves[first + min(index + 1u, 63u)].color;
+    return lerp(a, b, frac(frame));
+}
+
+void AtCurveTrail(Emitter e, float time, out float trailWidth, out float4 trailColor)
+{
+    uint first = (uint)e.options.z;
+    float frame = saturate(time) * 63.0;
+    uint index = (uint)frame;
+    Curve a = _Curves[first + index];
+    Curve b = _Curves[first + min(index + 1u, 63u)];
+    float t = frac(frame);
+    trailWidth = lerp(a.trailWidth, b.trailWidth, t);
+    trailColor = lerp(a.trailColor, b.trailColor, t);
+}
+
+[numthreads(64, 1, 1)]
+void InitTrails(uint3 thread : SV_DispatchThreadID)
+{
+    uint id = thread.x;
+    if (id < _TrackCount)
+    {
+        _Tracks[id] = (Track)0;
+        _TrackRunCounts[id] = 0;
+    }
+    if (id < 8u) _TrailCounters[id] = 0;
+    if (id == 0u) _TrailDispatchArgs.Store4(0, uint4(0u, 1u, 1u, 0u));
+}
+
+[numthreads(1, 1, 1)]
+void ResetTrails(uint3 thread : SV_DispatchThreadID)
+{
+    _TrailCounters[0] = 0u;
+    _TrailCounters[1] = 0u;
+    _TrailCounters[6] = 0u;
+}
+
+[numthreads(1, 1, 1)]
+void ResetPackCounters(uint3 thread : SV_DispatchThreadID)
+{
+    _TrailCounters[2] = 0u;
+    _TrailCounters[3] = 0u;
+    _TrailCounters[4] = 0u;
+}
+
+groupshared uint gsFreeTrackCount, gsFreeTrackBase, gsActiveTrackCount, gsActiveTrackBase;
+
+[numthreads(64, 1, 1)]
+void PruneTrails(uint3 thread : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local == 0u)
+    {
+        gsFreeTrackCount = 0u;
+        gsActiveTrackCount = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint id = thread.x;
+    bool isFree = false;
+    bool isActive = false;
+    uint localOffset = 0u;
+
+    if (id < _TrackCount)
+    {
+        Track track = _Tracks[id];
+        if (track.emitter != 0u)
+        {
+            Emitter e = _Emitters[track.emitter - 1u];
+            if (track.generation != e.generation)
+                track = (Track)0;
+            else
+            {
+                if (track.owner != 0u)
+                {
+                    Particle p = _State[track.owner - 1u];
+                    if (p.trail != id + 1u || p.emitter != track.emitter || p.positionAge.w + 1e-6 >= p.velocityLife.w)
+                    {
+                        track.owner = 0u;
+                        if (e.appearance.w > 0.5) track.count = 0u;
+                    }
+                }
+                float oldest = e.appearance.y - e.trailOptions.y;
+                while (track.count > 0u && _Points[PointIndex(id, track.first, 0u)].positionTime.w <= oldest)
+                {
+                    track.first++;
+                    if (track.first == _PointsPerTrack) track.first = 0u;
+                    track.count--;
+                }
+                if (track.owner == 0u && track.count == 0u) track.emitter = 0u;
+            }
+        }
+        _Tracks[id] = track;
+        if (track.emitter == 0u)
+        {
+            InterlockedAdd(gsFreeTrackCount, 1u, localOffset);
+            isFree = true;
+        }
+        else
+        {
+            InterlockedAdd(gsActiveTrackCount, 1u, localOffset);
+            isActive = true;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0u)
+    {
+        if (gsFreeTrackCount > 0u)
+            InterlockedAdd(_TrailCounters[0], gsFreeTrackCount, gsFreeTrackBase);
+        if (gsActiveTrackCount > 0u)
+            InterlockedAdd(_TrailCounters[6], gsActiveTrackCount, gsActiveTrackBase);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (isFree)
+        _FreeTracks[gsFreeTrackBase + localOffset] = id;
+    else if (isActive)
+        _ActiveTracks[gsActiveTrackBase + localOffset] = id;
+}
+
+// Dispatched via DispatchIndirect over alive particle count (_ParticleCounters[2]).
+[numthreads(64, 1, 1)]
+void AttachTrails(uint3 thread : SV_DispatchThreadID)
+{
+    uint idx = thread.x;
+    if (idx >= _ParticleCounters[2]) return;
+    uint id = _AliveOut[idx];
+    Particle p = _State[id];
+    if (p.emitter == 0u || p.trail != 0u) return;
+    Emitter e = _Emitters[p.emitter - 1u];
+    if (e.generation != p.generation || e.trailAxis.w < 1.0) return;
+    uint allocated;
+    InterlockedAdd(_TrailCounters[1], 1u, allocated);
+    if (allocated >= _TrailCounters[0])
+    {
+        InterlockedAdd(_TrailCounters[5], 1u);
+        return;
+    }
+    uint dest = _FreeTracks[allocated];
+    p.trail = dest + 1u;
+    _State[id] = p;
+    Track track = (Track)0;
+    track.emitter = p.emitter;
+    track.generation = p.generation;
+    track.owner = id + 1u;
+    TrackPoint sample;
+    sample.positionTime = float4(ParticleToWorld(e, p.positionAge.xyz), e.appearance.y);
+    sample.colorHalf4 = PackHalf4Gpu(AtCurveColor(e, p.positionAge.w / p.velocityLife.w));
+    sample.lengthAndBreak = float2(0.0, 0.0);
+    Append(dest, track, sample);
+    _Tracks[dest] = track;
+    uint activeSlot;
+    InterlockedAdd(_TrailCounters[6], 1u, activeSlot);
+    _ActiveTracks[activeSlot] = dest;
+}
+
+[numthreads(1, 1, 1)]
+void PrepareTrailDispatch(uint3 thread : SV_DispatchThreadID)
+{
+    uint activeCount = _TrailCounters[6];
+    _TrailDispatchArgs.Store4(0, uint4((activeCount + 63u) / 64u, 1u, 1u, 0u));
+}
+
+void SampleTrackInternal(uint id, inout Track track, Emitter e)
+{
+    if (track.owner == 0u || e.options.x == 0.0) return;
+    Particle p = _State[track.owner - 1u];
+    if (p.emitter != track.emitter || p.generation != track.generation || p.trail != id + 1u) return;
+
+    float4 newerPosTime = float4(ParticleToWorld(e, p.positionAge.xyz), e.appearance.y);
+    if (track.count == 0u)
+    {
+        TrackPoint newer;
+        newer.positionTime = newerPosTime;
+        newer.colorHalf4 = PackHalf4Gpu(AtCurveColor(e, p.positionAge.w / p.velocityLife.w));
+        newer.lengthAndBreak = float2(0.0, 0.0);
+        Append(id, track, newer);
+    }
+    else
+    {
+        TrackPoint older = _Points[PointIndex(id, track.first, track.count - 1u)];
+        float distance = length(newerPosTime.xyz - older.positionTime.xyz);
+        float elapsed = newerPosTime.w - older.positionTime.w;
+        if (distance < 1e-5 || (distance < e.trailOptions.z && elapsed < e.trailOptions.w)) return;
+        float4 newerColor = AtCurveColor(e, p.positionAge.w / p.velocityLife.w);
+        bool broken = distance > e.trailShape.x;
+        uint steps = broken ? 1u : clamp((uint)(distance / e.trailOptions.z), 1u, 4u);
+        if (steps == 1u)
+        {
+            TrackPoint pointValue;
+            pointValue.positionTime = newerPosTime;
+            pointValue.colorHalf4 = PackHalf4Gpu(newerColor);
+            pointValue.lengthAndBreak = float2(older.lengthAndBreak.x + (broken ? 0.0 : distance), broken ? 1.0 : 0.0);
+            Append(id, track, pointValue);
+        }
+        else
+        {
+            float4 olderColor = UnpackHalf4Gpu(older.colorHalf4);
+            float invSteps = 1.0 / (float)steps;
+            for (uint i = 1u; i <= steps; i++)
+            {
+                float t = i * invSteps;
+                TrackPoint pointValue;
+                pointValue.positionTime = lerp(older.positionTime, newerPosTime, t);
+                pointValue.colorHalf4 = PackHalf4Gpu(lerp(olderColor, newerColor, t));
+                pointValue.lengthAndBreak = float2(older.lengthAndBreak.x + distance * t, 0.0);
+                Append(id, track, pointValue);
+            }
+        }
+    }
+    _Tracks[id] = track;
+}
+
+// Dispatched via DispatchIndirect over active tracks (_TrailCounters[6])!
+[numthreads(64, 1, 1)]
+void SampleTrails(uint3 thread : SV_DispatchThreadID)
+{
+    uint activeIdx = thread.x;
+    if (activeIdx >= _TrailCounters[6]) return;
+    uint id = _ActiveTracks[activeIdx];
+    Track lane = _Tracks[id];
+    if (lane.emitter == 0u) return;
+    Emitter e = _Emitters[lane.emitter - 1u];
+    if (e.generation != lane.generation) return;
+    SampleTrackInternal(id, lane, e);
+}
+
+void WriteTrailRun(uint run, uint firstPoint, uint count, float4 axisAndMiter, float3 minimum, float3 maximum)
+{
+    uint pointDataByteOffset = (4u + _RunCapacity * 2u) * 16u;
+    _TrailData.Store4(64u + run * 16u, uint4(pointDataByteOffset, firstPoint, count, 0u));
+    _TrailData.Store4(64u + (_RunCapacity + run) * 16u, asuint(axisAndMiter));
+    _RunBounds[run] = float4((minimum + maximum) * 0.5, length((maximum - minimum) * 0.5));
+}
+
+uint3 PackTrack(uint id)
+{
+    _TrackRunCounts[id] = 0u;
+    Track lane = _Tracks[id];
+    if (lane.emitter == 0u) return 0u;
+    Emitter e = _Emitters[lane.emitter - 1u];
+    if (e.generation != lane.generation) return 0u;
+    if (lane.count < 2u) return uint3(1u, lane.count, 0u);
+
+    uint firstPoint = id * _PointsPerTrack;
+    uint firstRun = id * _RunsPerTrack;
+    uint payload = (4u + 2u * _RunCapacity) * 16u + firstPoint * BRG_TRAIL_VERTEX_STRIDE;
+    TrackPoint first = _Points[PointIndex(id, lane.first, 0u)];
+    TrackPoint last = _Points[PointIndex(id, lane.first, lane.count - 1u)];
+    float firstLen = first.lengthAndBreak.x;
+    float invExtent = 1.0 / max(0.0001, last.lengthAndBreak.x - firstLen);
+    float invTileLength = 1.0 / max(1e-6, e.trailShape.z);
+    float halfBaseWidth = e.trailOptions.x * 0.5;
+    float miter = max(1.0, e.trailShape.y);
+    bool isTiled = e.trailShape.w > 0.5;
+    bool constTrailCurve = (e.flags & 8u) != 0u;
+    float constWidth = 0.0;
+    float4 constColorMul = e.tint;
+    if (constTrailCurve)
+    {
+        Curve c0 = _Curves[(uint)e.options.z];
+        constWidth = max(0.0, c0.trailWidth * halfBaseWidth);
+        constColorMul = c0.trailColor * e.tint;
+    }
+
+    float4 axisAndMiter = float4(e.trailAxis.xyz, e.trailShape.y);
+    uint runStart = 0u;
+    uint runCount = 0u;
+    uint segments = 0u;
+    float3 previous = first.positionTime.xyz;
+    float3 minimum = (float3)3.402823e38;
+    float3 maximum = (float3)-3.402823e38;
+
+    for (uint i = 0u; i < lane.count; i++)
+    {
+        TrackPoint sample = _Points[PointIndex(id, lane.first, i)];
+        float3 position = sample.positionTime.xyz;
+        float3 delta = position - previous;
+        if (i != 0u && (sample.lengthAndBreak.y > 0.5 || dot(delta, delta) < 1e-10))
+        {
+            uint count = i - runStart;
+            if (count >= 2u)
+            {
+                WriteTrailRun(firstRun + runCount++, firstPoint + runStart, count, axisAndMiter, minimum, maximum);
+                segments += count - 1u;
+            }
+            runStart = i;
+            minimum = (float3)3.402823e38;
+            maximum = (float3)-3.402823e38;
+        }
+        previous = position;
+        float fraction = saturate((sample.lengthAndBreak.x - firstLen) * invExtent);
+        float width;
+        float4 col;
+        if (constTrailCurve)
+        {
+            width = constWidth;
+            col = UnpackHalf4Gpu(sample.colorHalf4) * constColorMul;
+        }
+        else
+        {
+            float cWidth;
+            float4 cColor;
+            AtCurveTrail(e, fraction, cWidth, cColor);
+            width = max(0.0, cWidth * halfBaseWidth);
+            col = UnpackHalf4Gpu(sample.colorHalf4) * cColor * e.tint;
+        }
+        float radius = width * miter;
+        minimum = min(minimum, position - radius);
+        maximum = max(maximum, position + radius);
+        float u = isTiled ? sample.lengthAndBreak.x * invTileLength : fraction;
+        uint address = payload + i * BRG_TRAIL_VERTEX_STRIDE;
+        _TrailData.Store4(address, asuint(float4(position, width)));
+        _TrailData.Store3(address + 16u, uint3(PackHalf2Gpu(col.r, col.g), PackHalf2Gpu(col.b, col.a), asuint(u)));
+    }
+    uint tailCount = lane.count - runStart;
+    if (tailCount >= 2u)
+    {
+        WriteTrailRun(firstRun + runCount++, firstPoint + runStart, tailCount, axisAndMiter, minimum, maximum);
+        segments += tailCount - 1u;
+    }
+    _TrackRunCounts[id] = runCount;
+    return uint3(1u, lane.count, segments);
+}
+
+groupshared uint trackTotal, pointTotal, segmentTotal;
+
+// Dispatched via DispatchIndirect over active tracks (_TrailCounters[6])!
+[numthreads(64, 1, 1)]
+void PackTrails(uint3 thread : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local == 0u)
+    {
+        trackTotal = 0u;
+        pointTotal = 0u;
+        segmentTotal = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint activeIdx = thread.x;
+    uint3 counts = activeIdx < _TrailCounters[6] ? PackTrack(_ActiveTracks[activeIdx]) : 0u;
+    if (counts.x != 0u)
+    {
+        InterlockedAdd(trackTotal, counts.x);
+        InterlockedAdd(pointTotal, counts.y);
+        InterlockedAdd(segmentTotal, counts.z);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0u && trackTotal != 0u)
+    {
+        InterlockedAdd(_TrailCounters[2], trackTotal);
+        InterlockedAdd(_TrailCounters[3], pointTotal);
+        InterlockedAdd(_TrailCounters[4], segmentTotal);
+    }
+}
+
+#define MAX_DRAW_GROUPS 32
+groupshared uint localCounts[MAX_DRAW_GROUPS];
+groupshared uint localIndexCounts[MAX_DRAW_GROUPS];
+groupshared uint groupBases[MAX_DRAW_GROUPS];
+
+bool VisibleRun(uint id)
+{
+    if (_DisableFrustumRejection != 0u) return true;
+    float4 sphere = _RunBounds[id];
+    for (uint i = 0u; i < 6u; i++)
+        if (dot(_Planes[i].xyz, sphere.xyz) + _Planes[i].w < -sphere.w)
+            return false;
+    return true;
+}
+
+// Dispatched via DispatchIndirect over active tracks (_TrailCounters[6])!
+[numthreads(64, 1, 1)]
+void CullTrails(uint3 thread : SV_DispatchThreadID, uint local : SV_GroupIndex)
+{
+    if (local < MAX_DRAW_GROUPS)
+    {
+        localCounts[local] = 0u;
+        localIndexCounts[local] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint activeIdx = thread.x;
+    uint id = 0u;
+    uint runCount = 0u;
+    uint group = 0u;
+    if (activeIdx < _TrailCounters[6])
+    {
+        id = _ActiveTracks[activeIdx];
+        Track track = _Tracks[id];
+        if (track.emitter != 0u)
+        {
+            Emitter e = _Emitters[track.emitter - 1u];
+            if (e.generation == track.generation && e.trailAxis.w >= 1.0)
+            {
+                group = (uint)e.trailAxis.w - 1u;
+                if (group < _GroupCount && group < MAX_DRAW_GROUPS)
+                    runCount = _TrackRunCounts[id];
+            }
+        }
+    }
+
+    uint first = id * _RunsPerTrack;
+    uint4 visibleMask = 0u;
+    uint visibleCount = 0u;
+    uint highestIndexCount = 0u;
+    for (uint run = 0u; run < runCount; run++)
+    {
+        uint instance = first + run;
+        if (!VisibleRun(instance)) continue;
+        uint bit = 1u << (run & 31u);
+        uint word = run >> 5;
+        visibleMask.x |= word == 0u ? bit : 0u;
+        visibleMask.y |= word == 1u ? bit : 0u;
+        visibleMask.z |= word == 2u ? bit : 0u;
+        visibleMask.w |= word == 3u ? bit : 0u;
+        visibleCount++;
+        uint length = _TrailData.Load(64u + instance * 16u + 8u);
+        highestIndexCount = max(highestIndexCount, (length - 1u) * 6u);
+    }
+    uint localOffset = 0u;
+    if (visibleCount > 0u)
+    {
+        InterlockedAdd(localCounts[group], visibleCount, localOffset);
+        InterlockedMax(localIndexCounts[group], highestIndexCount);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (local < _GroupCount && local < MAX_DRAW_GROUPS && localCounts[local] != 0u)
+    {
+        uint baseInstance;
+        _Args.InterlockedAdd(local * _ArgsStride + 4u, localCounts[local], baseInstance);
+        groupBases[local] = baseInstance;
+        uint previousIndexCount;
+        _Args.InterlockedMax(local * _ArgsStride, localIndexCounts[local], previousIndexCount);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (visibleCount == 0u) return;
+    uint offset = group * _VisibleStride + groupBases[group] + localOffset;
+    for (uint run = 0u; run < runCount; run++)
+    {
+        uint word = run >> 5;
+        uint bits = word < 2u ? (word == 0u ? visibleMask.x : visibleMask.y)
+                              : (word == 2u ? visibleMask.z : visibleMask.w);
+        if ((bits & (1u << (run & 31u))) != 0u)
+            _Visible.Store(offset++ * 4u, first + run);
+    }
+}

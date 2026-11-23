@@ -1,0 +1,51 @@
+{
+  "name": "com.fujisheng.brgparticle",
+  "version": "2.0.0",
+  "displayName": "BRG Particle",
+  "description": "High-performance data-oriented URP particle system (Burst + Compute + BRG Direct/Indirect + GPU-resident Quantized Baking) for Desktop, iOS Metal, and Android Vulkan.",
+  "unity": "6000.3",
+  "author": {
+    "name": "fujisheng",
+    "url": "https://github.com/fujisheng"
+  },
+  "documentationUrl": "https://github.com/fujisheng/BrgParticle/blob/main/Documentation~/GettingStarted.md",
+  "changelogUrl": "https://github.com/fujisheng/BrgParticle/blob/main/CHANGELOG.md",
+  "keywords": [
+    "unity",
+    "urp",
+    "particles",
+    "brg",
+    "batchrenderergroup",
+    "dots",
+    "burst",
+    "compute",
+    "vfx",
+    "trails"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fujisheng/BrgParticle.git"
+  },
+  "dependencies": {
+    "com.unity.burst": "1.8.30",
+    "com.unity.collections": "2.6.8",
+    "com.unity.entities": "1.4.8",
+    "com.unity.mathematics": "1.3.3",
+    "com.unity.render-pipelines.universal": "17.3.0",
+    "com.unity.modules.physics": "1.0.0",
+    "com.unity.modules.animation": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0"
+  },
+  "samples": [
+    {
+      "displayName": "Particle Showcase",
+      "description": "Live and baked effects, trails and ribbons.",
+      "path": "Samples~/Showcase"
+    },
+    {
+      "displayName": "Particle Stress",
+      "description": "Configurable emitter, particle and trail workloads.",
+      "path": "Samples~/Stress"
+    }
+  ]
+}
