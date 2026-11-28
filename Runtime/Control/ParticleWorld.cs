@@ -5,6 +5,7 @@ using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Entities;
 using Unity.Jobs;
+using Unity.Jobs.LowLevel.Unsafe;
 using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
@@ -50,7 +51,7 @@ namespace BrgParticle
             public bool Paused;
             public float Rate, Speed, TrailTime;
             public Color Tint;
-            public int Alive, Tracks;
+            public int Alive, Tracks, ActiveIndex;
 
             public void Reset(EffectHandle handle, int emitterCount, in SpawnOptions options)
             {
@@ -73,6 +74,7 @@ namespace BrgParticle
                 Tint = Color.white;
                 Alive = 0;
                 Tracks = 0;
+                ActiveIndex = -1;
             }
         }
 
@@ -81,18 +83,24 @@ namespace BrgParticle
             public EffectInstance Effect;
             public CompiledEmitter Definition;
             public Entity Entity;
-            public int Slot, Index, Alive, DrawGroupId, ExtendedCurveOffset;
+            public int Slot, Index, Alive, DrawGroupId, ExtendedCurveOffset, PriorityIndex;
             public uint Sequence;
             public int GpuGroup, GpuTrailGroup;
             public uint GpuGeneration;
             public float GpuUntil, GpuDrain, GpuChainReach;
             public Bounds GpuBounds;
             public double Time, Fraction, DistanceFraction;
-            public bool EmissionFinished, HasPreviousPosition, TransformCached;
+            public bool EmissionFinished, HasPreviousPosition, TransformCached, SimDirty, PackDirty, CachedPackLinear;
+            public bool HasContinuousSubEmitter, HasDeathSubEmitter, Needs3DWrite, HasTrailDrawKey;
+            public BrgRegistry.DrawKey TrailDrawKey;
+            public float CachedScaleTime;
+            public float3 CachedGravity;
+            public SimulationEmitter CachedSim;
             public Vector3 PreviousPosition, EmitterVelocity;
             public float FrameMovedDistance;
             public Matrix4x4 LastRootMatrix, EmitterMatrix, InverseEmitterMatrix, SimulationMatrix, InverseSimulation;
-            public float SimulationScale, GeometryExtent;
+            public float SimulationScale, HierarchyScale, LocalScale, GeometryExtent;
+            public float3 SimulationScale3, HierarchyScale3, LocalScale3;
             public Vector3 WorldAxis;
             public Quaternion SimulationRotation;
             public Transform AnimationAnchor;
@@ -113,6 +121,7 @@ namespace BrgParticle
                 Alive = 0;
                 DrawGroupId = drawGroupId;
                 ExtendedCurveOffset = extendedCurveOffset;
+                PriorityIndex = -1;
                 Sequence = 0;
                 GpuGroup = 0;
                 GpuTrailGroup = -1;
@@ -127,9 +136,32 @@ namespace BrgParticle
                 EmissionFinished = false;
                 HasPreviousPosition = false;
                 TransformCached = false;
+                SimDirty = true;
+                PackDirty = true;
+                CachedPackLinear = false;
+                HasContinuousSubEmitter = false;
+                HasDeathSubEmitter = false;
+                var s = definition.Settings;
+                if (s.SubEmitters != null)
+                {
+                    for (int si = 0; si < s.SubEmitters.Length; si++)
+                        if (s.SubEmitters[si].Event == ParticleEventType.Death && s.SubEmitters[si].Count > 0)
+                        {
+                            HasDeathSubEmitter = true;
+                            break;
+                        }
+                }
+                Needs3DWrite = s.Geometry == ParticleGeometry.Mesh || s.Use3DStartSize || s.Use3DSizeOverLifetime ||
+                               s.Use3DStartRotation || s.Use3DRotationOverLifetime || s.AlignToDirection;
+                HasTrailDrawKey = false;
+                CachedScaleTime = float.NaN;
+                CachedGravity = new float3(float.NaN);
                 PreviousPosition = Vector3.zero;
                 EmitterVelocity = Vector3.zero;
                 FrameMovedDistance = 0f;
+                SimulationScale3 = new float3(1f);
+                HierarchyScale3 = new float3(1f);
+                LocalScale3 = new float3(1f);
                 GeometryExtent = definition.GeometryExtent;
                 AnimationAnchor = null;
                 AnimationParameters = null;
@@ -201,7 +233,8 @@ namespace BrgParticle
         private double accumulator, droppedSeconds;
         private ulong droppedParticles, droppedEvents;
         private long nextParticleId;
-        private bool disposed, advancing, sortDirty;
+        private int nonZeroPriorityCount, continuousSubEmitterCount, activeBakedCount;
+        private bool disposed, advancing, sortDirty, linearColorSpace;
 
         public event Action<ParticleEvent> ParticleEventRaised;
         public World EcsWorld => ecsWorld;
@@ -220,7 +253,7 @@ namespace BrgParticle
             emitterType = ecsWorld.EntityManager.CreateArchetype(typeof(ParticleEmitterEntity));
             budget = capacity.Validated();
             rendering = enableRendering;
-            particles = new ParticlePagePool(budget.Particles, budget.DrawGroups);
+            particles = new ParticlePagePool(budget.Particles, budget.DrawGroups, budget.Emitters);
             emitterData = new NativeArray<SimulationEmitter>(budget.Emitters, Allocator.Persistent);
             curves = new NativeList<CurveSample>(128, Allocator.Persistent);
             extendedCurves = new NativeList<ExtendedCurveSample>(64, Allocator.Persistent);
@@ -239,6 +272,7 @@ namespace BrgParticle
             nextEvents = new List<DeferredSpawn>(budget.EventsPerTick);
             dueEvents = new List<DeferredSpawn>(budget.EventsPerTick);
             notifications = new List<ParticleEvent>(budget.EventsPerTick);
+            linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
         }
 
         private static Stack<int> FreeSlots(int count)
@@ -307,9 +341,9 @@ namespace BrgParticle
             for (int index = 0; index < definition.Emitters.Length; index++)
             {
                 var def = definition.Emitters[index];
-                if (def.Settings.Needs3DTransform)
+                if (def.Settings.Needs3DTransform || def.Settings.Geometry == ParticleGeometry.Mesh || def.Settings.AlignToDirection)
                     particles.Ensure3DColumns();
-                ReserveEmitter(instance, def, index);
+                ReserveEmitter(instance, definition, def, index);
                 var emitter = instance.Emitters[index];
                 if (anchors != null)
                 {
@@ -317,25 +351,39 @@ namespace BrgParticle
                     emitter.AnimationParameters = parameters[index];
                     UpdateTransform(emitter, 0f);
                 }
-                if (def.Settings.Prewarm && def.Settings.Loop && !def.Settings.OnlySubEmitter)
+                if (def.Settings.Prewarm && def.Settings.Loop && !def.Settings.OnlySubEmitter && def.Settings.SimulationSpeed > 0f)
                 {
                     anyPrewarm = true;
-                    prewarmDuration = Mathf.Max(prewarmDuration, def.Settings.Duration);
+                    prewarmDuration = Mathf.Max(prewarmDuration, def.Settings.Duration / def.Settings.SimulationSpeed);
                 }
             }
-            sortDirty = true;
+            if (nonZeroPriorityCount > 0)
+                sortDirty = true;
 
             if (TryStartCompute(instance))
                 return instance.Handle;
 
             if (anyPrewarm)
             {
+                // Freeze all other emitters once before prewarm loop so each prewarm tick only touches `instance.Emitters`!
+                for (int pIdx = 0; pIdx < priorityOrder.Count; pIdx++)
+                {
+                    int otherSlot = priorityOrder[pIdx];
+                    var other = emitters[otherSlot];
+                    if (other.Effect != instance && other.CachedScaleTime != 0f)
+                    {
+                        other.CachedScaleTime = 0f;
+                        var sim = emitterData[otherSlot];
+                        sim.ScaleTime = 0f;
+                        emitterData[otherSlot] = sim;
+                    }
+                }
                 int ticks = Mathf.CeilToInt(Mathf.Min(prewarmDuration, 30) / FixedDelta);
                 advancing = true;
                 try
                 {
                     for (int i = 0; i < ticks; i++)
-                        Simulate(FixedDelta, instance);
+                        Simulate(FixedDelta, instance, true);
                 }
                 finally
                 {
@@ -353,19 +401,14 @@ namespace BrgParticle
             var instance = effectPool.Count > 0 ? effectPool.Pop() : new EffectInstance();
             instance.Reset(new EffectHandle(worldId, slot, generations[slot]), emitterCount, in options);
             effects[slot] = instance;
+            instance.ActiveIndex = activeEffects.Count;
             activeEffects.Add(slot);
             return instance;
         }
 
-        private void ReserveEmitter(EffectInstance effect, CompiledEmitter definition, int index)
+        private void ReserveEmitter(EffectInstance effect, CompiledEffect compiledEffect, CompiledEmitter definition, int index)
         {
             int slot = availableEmitters.Pop();
-            var entity = ecsWorld.EntityManager.CreateEntity(emitterType);
-            ecsWorld.EntityManager.SetComponentData(entity, new ParticleEmitterEntity
-            {
-                EffectSlot = effect.Handle.Slot, RuntimeSlot = slot, EmitterIndex = index,
-                Generation = effect.Handle.Generation, Seed = effect.Seed
-            });
             if (++emitterGenerations[slot] == 0)
                 emitterGenerations[slot]++;
 
@@ -378,9 +421,28 @@ namespace BrgParticle
             int extOffset = definition.HasExtendedCurves &&
                 extendedCurveOffsets.TryGetValue(definition, out int eo) ? eo : -1;
             var state = emitterPool.Count > 0 ? emitterPool.Pop() : new RuntimeEmitter();
-            state.Reset(slot, index, effect, definition, entity, emitterGenerations[slot], drawGroupId, extOffset);
+            state.Reset(slot, index, effect, definition, Entity.Null, emitterGenerations[slot], drawGroupId, extOffset);
             effect.Emitters[index] = emitters[slot] = state;
+            state.PriorityIndex = priorityOrder.Count;
             priorityOrder.Add(slot);
+            if (definition.Settings.Priority != 0)
+                nonZeroPriorityCount++;
+            var links = definition.Settings.SubEmitters;
+            if (links != null && links.Length > 0)
+            {
+                for (int k = 0; k < links.Length; k++)
+                {
+                    if (links[k].Event != ParticleEventType.Birth)
+                        continue;
+                    var tgt = compiledEffect.Emitters[links[k].EmitterIndex].Settings;
+                    if (tgt.Rate > 0f || tgt.RateOverDistance > 0f || tgt.UseRateOverTimeCurve)
+                    {
+                        state.HasContinuousSubEmitter = true;
+                        continuousSubEmitterCount++;
+                        break;
+                    }
+                }
+            }
             if ((state.Settings.Trail?.Mode ?? ParticleTrailMode.Off) != ParticleTrailMode.Off)
                 trailEmitterCount++;
             UpdateTransform(state, 0f);
@@ -390,8 +452,12 @@ namespace BrgParticle
         {
             if (!sortDirty)
                 return;
-            priorityOrder.Sort(comparePriority);
             sortDirty = false;
+            if (nonZeroPriorityCount == 0)
+                return;
+            priorityOrder.Sort(comparePriority);
+            for (int i = 0; i < priorityOrder.Count; i++)
+                emitters[priorityOrder[i]].PriorityIndex = i;
         }
 
         private int ComparePriority(int a, int b)
@@ -478,6 +544,9 @@ namespace BrgParticle
                 accumulator += seconds;
                 return 0;
             }
+#if UNITY_EDITOR
+            linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
+#endif
             advancing = true;
             try
             {
@@ -563,7 +632,11 @@ namespace BrgParticle
                 {
                     effect.Tint = value.Tint;
                     for (int i = 0; i < effect.EmitterCount; i++)
-                        MarkDrawGroupDirty(effect.Emitters[i].DrawGroupId);
+                    {
+                        var e = effect.Emitters[i];
+                        e.PackDirty = true;
+                        MarkDrawGroupDirty(e.DrawGroupId);
+                    }
                 }
             }
             else if (value.Parameter == ParticleParameter.PlaybackSpeed)
@@ -575,6 +648,8 @@ namespace BrgParticle
                 for (int i = 0; i < effect.EmitterCount; i++)
                 {
                     var e = effect.Emitters[i];
+                    e.TransformCached = false;
+                    e.PackDirty = true;
                     UpdateTransform(e, 0f);
                     if (e.Settings.Space != ParticleSpace.World)
                         MarkDrawGroupDirty(e.DrawGroupId);
@@ -582,43 +657,62 @@ namespace BrgParticle
             }
         }
 
-        private unsafe void Simulate(float dt, EffectInstance only)
+        private unsafe void Simulate(float dt, EffectInstance only, bool prewarmOnly = false)
         {
             using var marker = SimulationMarker.Auto();
             SortEmitters();
 
-            // 1. Reclaim expired particles ONLY across pages flagged by BurstParticleSimulator (O(1) skip when none expired!)
+            // 1. Reclaim ONLY exact expired slots via 64-bit PageExpiredMask (lzcnt descending order, zero live-slot scan!).
             if (particles.ExpiredFlag[0] != 0)
             {
+                bool hasGlobalEventHandler = ParticleEventRaised != null;
                 bool anyStillExpired = false;
                 for (int pIdx = particles.ActivePages.Length - 1; pIdx >= 0; pIdx--)
                 {
                     int page = particles.ActivePages[pIdx];
-                    if (particles.PageHasExpired[page] == 0)
+                    ulong mask = particles.PageExpiredMask[page];
+                    if (mask == 0UL)
                         continue;
                     int baseSlot = page * ParticlePagePool.PageSize;
-                    bool pageStillExpired = false;
-                    for (int local = particles.PageCounts[page] - 1; local >= 0; local--)
+                    ulong remainingMask = 0UL;
+                    while (mask != 0UL)
                     {
+                        int local = 63 - math.lzcnt(mask);
+                        mask &= ~(1UL << local);
                         int slot = baseSlot + local;
                         var life = particles.Life[slot];
-                        if (!(life.Age + 1e-6f >= life.Lifetime))
-                            continue;
                         var emitter = emitters[life.EmitterSlot];
                         if ((only == null || emitter.Effect == only) && !emitter.Effect.Paused)
                         {
                             OnParticleDeath(emitter, slot);
-                            Notify(emitter, ParticleEventType.Death, WorldPosition(emitter, slot), life);
-                            FreeParticle(emitter, page, local);
+                            if (hasGlobalEventHandler || emitter.HasDeathSubEmitter)
+                                Notify(emitter, ParticleEventType.Death, WorldPosition(emitter, slot), life);
+                            particles.FreeAt(page, local, out int movedFrom, out int movedTo);
+                            if (movedFrom >= 0)
+                            {
+                                OnParticleSlotMoved(movedFrom, movedTo);
+                                if (remainingMask != 0UL)
+                                {
+                                    int fromLocal = movedFrom - baseSlot;
+                                    ulong fromBit = 1UL << fromLocal;
+                                    if ((remainingMask & fromBit) != 0UL)
+                                    {
+                                        remainingMask = (remainingMask & ~fromBit) | (1UL << (movedTo - baseSlot));
+                                    }
+                                }
+                            }
+                            emitter.Alive--;
+                            emitter.Effect.Alive--;
+                            MarkDrawGroupDirty(emitter.DrawGroupId);
                         }
                         else
                         {
-                            pageStillExpired = true;
+                            remainingMask |= 1UL << local;
                         }
                     }
                     if (particles.PageCounts[page] > 0)
-                        particles.PageHasExpired[page] = pageStillExpired ? (byte)1 : (byte)0;
-                    anyStillExpired |= pageStillExpired;
+                        particles.PageExpiredMask[page] = remainingMask;
+                    anyStillExpired |= remainingMask != 0UL;
                 }
                 particles.ExpiredFlag[0] = anyStillExpired ? 1 : 0;
             }
@@ -640,80 +734,45 @@ namespace BrgParticle
             }
             events.Clear();
 
-            // 3. Advance trail clocks
-            foreach (int slot in activeEffects)
+            // 3. Advance trail clocks & deduplicate Follow.localToWorldMatrix ONCE per EffectInstance
+            if (only != null)
             {
-                var effect = effects[slot];
-                if (!effect.Paused && (only == null || effect == only))
-                    effect.TrailTime += dt * effect.Speed;
+                if (!only.Paused)
+                    only.TrailTime += dt * only.Speed;
+                if (only.Follow != null)
+                    only.Matrix = only.Follow.localToWorldMatrix;
+            }
+            else
+            {
+                for (int i = 0; i < activeEffects.Count; i++)
+                {
+                    var effect = effects[activeEffects[i]];
+                    if (!effect.Paused)
+                        effect.TrailTime += dt * effect.Speed;
+                    if (effect.Follow != null)
+                        effect.Matrix = effect.Follow.localToWorldMatrix;
+                }
             }
 
-            // 4. Update emitter transforms (cached when root hasn't moved), build Burst SimulationEmitter table, emit new particles
+            // 4. Update emitter transforms & cached Burst SimulationEmitter table, emit new particles
             float3 gravity = Physics.gravity;
             bool hasCollisions = false, hasSceneCollisions = false;
-            for (int pIdx = 0; pIdx < priorityOrder.Count; pIdx++)
+            if (only != null)
             {
-                int slot = priorityOrder[pIdx];
-                var emitter = emitters[slot];
-                var effect = emitter.Effect;
-                var def = emitter.Definition;
-                var settings = def.Settings;
-                float elapsed = !effect.Paused && (only == null || effect == only) ? dt * effect.Speed : 0f;
-                bool moved = UpdateTransform(emitter, elapsed);
-                if (moved && settings.Space != ParticleSpace.World)
-                    MarkDrawGroupDirty(emitter.DrawGroupId);
-                if (emitter.AnimationParameters != null)
-                    MarkDrawGroupDirty(emitter.DrawGroupId);
-
-                float3 effForce = (float3)settings.Force + gravity * settings.GravityModifier;
-                float3x3 worldToSim = settings.Space == ParticleSpace.World
-                    ? float3x3.identity
-                    : new float3x3(
-                        new float3(emitter.InverseSimulation.m00, emitter.InverseSimulation.m10, emitter.InverseSimulation.m20),
-                        new float3(emitter.InverseSimulation.m01, emitter.InverseSimulation.m11, emitter.InverseSimulation.m21),
-                        new float3(emitter.InverseSimulation.m02, emitter.InverseSimulation.m12, emitter.InverseSimulation.m22));
-
-                emitterData[slot] = new SimulationEmitter
-                {
-                    ScaleTime = elapsed > 0 ? effect.Speed : 0f,
-                    Drag = settings.Drag,
-                    Noise = settings.Noise,
-                    NoiseFrequency = settings.NoiseFrequency > 0 ? settings.NoiseFrequency : 1f,
-                    NoiseScrollSpeed = settings.NoiseScrollSpeed,
-                    NoiseOctaves = settings.NoiseOctaves,
-                    NoiseStrengthAxes = settings.NoiseStrengthAxes,
-                    NoiseRotationAmount = settings.NoiseRotationAmount,
-                    NoiseSizeAmount = settings.NoiseSizeAmount,
-                    Force = effForce,
-                    Collision = settings.Collision,
-                    CollisionCenter = settings.CollisionCenter,
-                    CollisionSize = settings.CollisionSize,
-                    Bounce = settings.Bounce,
-                    CollisionDampen = settings.CollisionDampen,
-                    CollisionLifetimeLoss = settings.CollisionLifetimeLoss,
-                    VelocityOrbital = settings.VelocityOrbital,
-                    VelocityRadial = settings.VelocityRadial,
-                    Origin = emitter.InverseSimulation.MultiplyPoint3x4(emitter.EmitterMatrix.GetColumn(3)),
-                    SpeedLimit = settings.SpeedLimit,
-                    SpeedLimit3D = settings.SpeedLimit3D,
-                    LimitDampen = settings.LimitDampen,
-                    WorldToSimRotation = worldToSim,
-                    Curves = def.CurveOffset,
-                    ExtendedCurves = emitter.ExtendedCurveOffset,
-                    Flags = def.StaticSimFlags
-                };
-                if (elapsed > 0 && effect.Playing && !emitter.EmissionFinished && !settings.OnlySubEmitter)
-                    TickEmission(emitter, elapsed);
-                if (emitter.Alive != 0)
-                {
-                    hasCollisions |= settings.Collision != ParticleCollision.Disabled;
-                    hasSceneCollisions |= settings.Collision == ParticleCollision.Scene;
-                }
+                for (int ei = 0; ei < only.EmitterCount; ei++)
+                    StepEmitterSetup(only.Emitters[ei], dt, gravity, prewarmOnly, ref hasCollisions, ref hasSceneCollisions);
+            }
+            else
+            {
+                for (int pIdx = 0; pIdx < priorityOrder.Count; pIdx++)
+                    StepEmitterSetup(emitters[priorityOrder[pIdx]], dt, gravity, prewarmOnly, ref hasCollisions, ref hasSceneCollisions);
             }
 
             // 5. Parallel per-page Burst SIMD simulation!
             if (particles.ActivePages.Length > 0)
             {
+                int workers = math.max(1, JobsUtility.JobWorkerCount);
+                int batch = math.clamp(particles.ActivePages.Length / (workers * 2), 1, 16);
                 var job = new BurstParticleSimulator
                 {
                     ActivePages = particles.ActivePages.AsArray(),
@@ -725,20 +784,22 @@ namespace BrgParticle
                     Positions = particles.Positions,
                     Previous = particles.Previous,
                     Velocities = particles.Velocities,
+                    Euler3D = particles.Euler3D,
                     Life = particles.Life,
                     Rotation3D = particles.Rotation3D,
-                    PageHasExpired = particles.PageHasExpired,
+                    BaseRotation3D = particles.BaseRotation3D,
+                    PageExpiredMask = particles.PageExpiredMask,
                     ExpiredFlagPtr = (int*)NativeArrayUnsafeUtility.GetUnsafePtr(particles.ExpiredFlag),
                     Has3DColumns = particles.Has3DColumns,
                     DeltaTime = dt
                 };
                 using (IntegrationMarker.Auto())
-                    job.Schedule(particles.ActivePages.Length, 8).Complete();
+                    job.Schedule(particles.ActivePages.Length, batch).Complete();
                 if (hasSceneCollisions)
                     ResolveSceneCollisions();
             }
 
-            // 6. Collision notifications & sub-emitters
+            // 6. Collision notifications & continuous/event sub-emitters
             if (hasCollisions)
             {
                 for (int pIdx = particles.ActivePages.Length - 1; pIdx >= 0; pIdx--)
@@ -757,6 +818,9 @@ namespace BrgParticle
                     }
                 }
             }
+
+            if (continuousSubEmitterCount > 0 && particles.ActivePages.Length > 0)
+                TickContinuousBirthSubEmitters(dt, only);
 
             TickTrails(only);
             TickPlayback(dt, only);
@@ -783,6 +847,183 @@ namespace BrgParticle
                 foreach (var notification in notifications)
                     handler(notification);
             notifications.Clear();
+        }
+
+        private void StepEmitterSetup(RuntimeEmitter emitter, float dt, float3 gravity, bool prewarmOnly,
+            ref bool hasCollisions, ref bool hasSceneCollisions)
+        {
+            var effect = emitter.Effect;
+            var def = emitter.Definition;
+            var settings = def.Settings;
+            bool activeSim = !effect.Paused && (!prewarmOnly || settings.OnlySubEmitter || (settings.Prewarm && settings.Loop));
+            float simSpeed = math.max(0f, settings.SimulationSpeed);
+            float scaleTime = activeSim ? effect.Speed * simSpeed : 0f;
+            float elapsed = dt * scaleTime;
+            bool moved = UpdateTransform(emitter, elapsed, refreshFollow: false);
+            if (moved)
+            {
+                emitter.PackDirty = true;
+                if (settings.Space != ParticleSpace.World)
+                    MarkDrawGroupDirty(emitter.DrawGroupId);
+            }
+            if (emitter.AnimationParameters != null)
+            {
+                emitter.PackDirty = true;
+                MarkDrawGroupDirty(emitter.DrawGroupId);
+            }
+
+            bool gravityChanged = (settings.GravityModifier != 0f || settings.UseRandomGravityModifier) && !math.all(gravity == emitter.CachedGravity);
+            if (moved || emitter.SimDirty || gravityChanged)
+            {
+                bool worldSpace = settings.Space == ParticleSpace.World;
+                float3x3 worldToSim = worldSpace
+                    ? float3x3.identity
+                    : new float3x3(
+                        new float3(emitter.InverseSimulation.m00, emitter.InverseSimulation.m10, emitter.InverseSimulation.m20),
+                        new float3(emitter.InverseSimulation.m01, emitter.InverseSimulation.m11, emitter.InverseSimulation.m21),
+                        new float3(emitter.InverseSimulation.m02, emitter.InverseSimulation.m12, emitter.InverseSimulation.m22));
+                float3 gravityInSim = worldSpace ? gravity : math.mul(worldToSim, gravity);
+                float3 effForce = settings.UseRandomGravityModifier
+                    ? (float3)settings.Force
+                    : (float3)settings.Force + gravityInSim * settings.GravityModifier;
+
+                var simFlags = def.StaticSimFlags;
+                if (settings.UseRandomGravityModifier)
+                    simFlags |= SimulationFlags.RandomGravity;
+
+                float3x3 velToSim = float3x3.identity;
+                float3x3 forceToSim = float3x3.identity;
+                bool needEmitterToWorld = (settings.UseVelocityOverLifetimeModule && settings.VelocitySpace != ParticleSpace.World) ||
+                    (settings.UseForceOverLifetime && settings.ForceSpace != ParticleSpace.World);
+                float3x3 emitterToWorld = float3x3.identity;
+                if (needEmitterToWorld)
+                {
+                    emitterToWorld = new float3x3(
+                        math.normalizesafe(new float3(emitter.EmitterMatrix.m00, emitter.EmitterMatrix.m10, emitter.EmitterMatrix.m20), new float3(1, 0, 0)),
+                        math.normalizesafe(new float3(emitter.EmitterMatrix.m01, emitter.EmitterMatrix.m11, emitter.EmitterMatrix.m21), new float3(0, 1, 0)),
+                        math.normalizesafe(new float3(emitter.EmitterMatrix.m02, emitter.EmitterMatrix.m12, emitter.EmitterMatrix.m22), new float3(0, 0, 1)));
+                }
+
+                if (settings.UseVelocityOverLifetimeModule)
+                {
+                    if (settings.VelocitySpace == ParticleSpace.World)
+                    {
+                        if (!worldSpace)
+                        {
+                            velToSim = worldToSim;
+                            simFlags |= SimulationFlags.TransformVelocity;
+                        }
+                    }
+                    else
+                    {
+                        velToSim = worldSpace ? emitterToWorld : math.mul(worldToSim, emitterToWorld);
+                        if (worldSpace || settings.Rotation != Vector3.zero)
+                            simFlags |= SimulationFlags.TransformVelocity;
+                    }
+                }
+
+                if (settings.UseForceOverLifetime)
+                {
+                    if (settings.ForceSpace == ParticleSpace.World)
+                    {
+                        if (!worldSpace)
+                        {
+                            forceToSim = worldToSim;
+                            simFlags |= SimulationFlags.TransformForce;
+                        }
+                    }
+                    else
+                    {
+                        forceToSim = worldSpace ? emitterToWorld : math.mul(worldToSim, emitterToWorld);
+                        if (worldSpace || settings.Rotation != Vector3.zero)
+                            simFlags |= SimulationFlags.TransformForce;
+                    }
+                }
+
+                float3 orbitalVel = settings.VelocityOrbital;
+                if ((simFlags & SimulationFlags.TransformVelocity) != 0 && math.any(orbitalVel != 0))
+                    orbitalVel = math.mul(velToSim, orbitalVel);
+                float3 orbitalOffset = settings.VelocityOrbitalOffset;
+                if (settings.UseVelocityOverLifetimeModule && math.any(orbitalOffset != 0))
+                {
+                    if ((simFlags & SimulationFlags.TransformVelocity) != 0)
+                        orbitalOffset = math.mul(velToSim, orbitalOffset);
+                    else if ((simFlags & SimulationFlags.VelocityWorldSpace) != 0)
+                        orbitalOffset = math.mul(worldToSim, orbitalOffset);
+                }
+                float3 origin = worldSpace
+                    ? new float3(emitter.EmitterMatrix.m03, emitter.EmitterMatrix.m13, emitter.EmitterMatrix.m23)
+                    : (float3)emitter.InverseSimulation.MultiplyPoint3x4(emitter.EmitterMatrix.GetColumn(3));
+
+                float limitDecay = 1f;
+                if (settings.UseLimitVelocity)
+                {
+                    float damp = math.saturate(settings.LimitDampen);
+                    limitDecay = damp >= 0.9999f ? 0f : math.pow(math.max(0f, 1f - damp), elapsed * 30f);
+                }
+
+                emitter.CachedSim = new SimulationEmitter
+                {
+                    ScaleTime = scaleTime,
+                    Drag = settings.Drag,
+                    Noise = settings.Noise,
+                    NoiseFrequency = settings.NoiseFrequency > 0 ? settings.NoiseFrequency : 1f,
+                    NoiseScrollSpeed = settings.NoiseScrollSpeed,
+                    NoiseOctaves = settings.NoiseOctaves,
+                    NoiseStrengthAxes = settings.NoiseStrengthAxes,
+                    NoiseRotationAmount = settings.NoiseRotationAmount,
+                    NoiseSizeAmount = settings.NoiseSizeAmount,
+                    NoisePositionAmount = settings.NoisePositionAmount,
+                    GravityModifierMin = settings.GravityModifier,
+                    GravityModifierMax = settings.GravityModifierMax,
+                    Force = effForce,
+                    GravityVector = gravityInSim,
+                    Collision = settings.Collision,
+                    CollisionCenter = settings.CollisionCenter,
+                    CollisionSize = settings.CollisionSize,
+                    Bounce = settings.Bounce,
+                    CollisionDampen = settings.CollisionDampen,
+                    CollisionLifetimeLoss = settings.CollisionLifetimeLoss,
+                    VelocityOrbital = orbitalVel,
+                    VelocityRadial = settings.VelocityRadial,
+                    Origin = origin,
+                    OrbitalCenter = origin + orbitalOffset,
+                    SpeedLimit = settings.SpeedLimit,
+                    SpeedLimit3D = settings.SpeedLimit3D,
+                    LimitDampen = settings.LimitDampen,
+                    LimitDecay = limitDecay,
+                    ConstantSpeed = def.ConstantSpeedValue,
+                    WorldToSimRotation = worldToSim,
+                    VelocityToSimRotation = velToSim,
+                    ForceToSimRotation = forceToSim,
+                    Curves = def.CurveOffset,
+                    ExtendedCurves = emitter.ExtendedCurveOffset,
+                    Flags = simFlags
+                };
+                emitter.SimDirty = false;
+                emitter.CachedScaleTime = scaleTime;
+                emitter.CachedGravity = gravity;
+                emitterData[emitter.Slot] = emitter.CachedSim;
+            }
+            else if (scaleTime != emitter.CachedScaleTime)
+            {
+                emitter.CachedScaleTime = scaleTime;
+                emitter.CachedSim.ScaleTime = scaleTime;
+                if (settings.UseLimitVelocity)
+                {
+                    float damp = math.saturate(settings.LimitDampen);
+                    emitter.CachedSim.LimitDecay = damp >= 0.9999f ? 0f : math.pow(math.max(0f, 1f - damp), elapsed * 30f);
+                }
+                emitterData[emitter.Slot] = emitter.CachedSim;
+            }
+
+            if (elapsed > 0 && effect.Playing && !emitter.EmissionFinished && !settings.OnlySubEmitter)
+                TickEmission(emitter, elapsed);
+            if (emitter.Alive != 0)
+            {
+                hasCollisions |= settings.Collision != ParticleCollision.Disabled;
+                hasSceneCollisions |= settings.Collision == ParticleCollision.Scene;
+            }
         }
 
         private static bool AllEmittersFinished(EffectInstance effect)
@@ -818,8 +1059,12 @@ namespace BrgParticle
             double activeStart = Math.Max(0, start - delay);
             double activeEnd = end - delay;
             double activeDt = activeEnd - activeStart;
+            float emitterNorm = EmitterNormalizedTime(emitter);
+            float rateValue = settings.UseRateOverTimeCurve && emitter.Definition.HasEmitterCurves
+                ? math.max(0f, SampleEmitterCurves(emitter.Definition.EmitterCurves, emitterNorm).RateOverTime)
+                : settings.Rate;
 
-            double amount = emitter.Fraction + activeDt * settings.Rate * emitter.Effect.Rate * emitter.AnimationRate;
+            double amount = emitter.Fraction + activeDt * rateValue * emitter.Effect.Rate * emitter.AnimationRate;
             long emitCount = (long)Math.Min(int.MaxValue, Math.Floor(amount + 1e-6));
             emitter.Fraction = Math.Max(0, amount - Math.Floor(amount + 1e-6));
 
@@ -831,6 +1076,9 @@ namespace BrgParticle
                 emitter.DistanceFraction = Math.Max(0, distAmt - distCount);
                 emitCount = Math.Min(int.MaxValue, emitCount + distCount);
             }
+
+            if (emitCount > 0 && !EmitCompute(emitter, (int)emitCount))
+                Emit(emitter, (int)emitCount, default, 0, false, default);
 
             var bursts = settings.Bursts;
             if (bursts != null && bursts.Length > 0)
@@ -859,18 +1107,17 @@ namespace BrgParticle
                             int cnt = burst.EffectiveMaxCount > burst.Count
                                 ? rng.NextInt(burst.Count, burst.EffectiveMaxCount + 1)
                                 : burst.Count;
-                            emitCount = Math.Min(int.MaxValue, emitCount + cnt);
+                            if (cnt > 0 && !EmitCompute(emitter, cnt))
+                                Emit(emitter, cnt, default, 0, false, default, true);
                         }
                     }
                 }
             }
             if (!settings.Loop && activeEnd + 1e-8 >= settings.Duration)
                 emitter.EmissionFinished = true;
-            if (emitCount > 0 && !EmitCompute(emitter, (int)emitCount))
-                Emit(emitter, (int)emitCount, default, 0, false, default);
         }
 
-        private void Emit(RuntimeEmitter emitter, int count, Vector3 worldPosition, int depth, bool atPosition, in DeferredSpawn inherit)
+        private void Emit(RuntimeEmitter emitter, int count, Vector3 worldPosition, int depth, bool atPosition, in DeferredSpawn inherit, bool isBurst = false)
         {
             var settings = emitter.Settings;
             int used = Math.Min(count, Math.Min(settings.MaxParticles - emitter.Alive, particles.Capacity - particles.TotalAlive));
@@ -880,10 +1127,12 @@ namespace BrgParticle
             var placement = emitter.EmitterMatrix;
             if (atPosition)
                 placement.SetColumn(3, new Vector4(worldPosition.x, worldPosition.y, worldPosition.z, 1));
-            Matrix4x4 conversion = emitter.InverseSimulation * placement;
+            Matrix4x4 conversion = settings.Space == ParticleSpace.World
+                ? placement
+                : emitter.InverseSimulation * placement;
 
             float3 inheritVel = float3.zero;
-            if (settings.UseInheritVelocity)
+            if (settings.UseInheritVelocity && settings.Space != ParticleSpace.Local)
                 inheritVel = emitter.InverseSimulation.MultiplyVector(emitter.EmitterVelocity * settings.InheritVelocityMultiplier);
 
             bool hasInheritColor = atPosition && (inherit.InheritFlags & ParticleSubEmitterInherit.Color) != 0;
@@ -891,6 +1140,36 @@ namespace BrgParticle
             bool hasInheritRot = atPosition && (inherit.InheritFlags & ParticleSubEmitterInherit.Rotation) != 0;
             bool hasInheritLife = atPosition && (inherit.InheritFlags & ParticleSubEmitterInherit.Lifetime) != 0;
             bool use3D = particles.Has3DColumns;
+            float emitterNorm = EmitterNormalizedTime(emitter);
+            EmitterCurveSample emitterCurve = emitter.Definition.HasEmitterCurves
+                ? SampleEmitterCurves(emitter.Definition.EmitterCurves, emitterNorm)
+                : default;
+
+            // Hoist loop-invariant emission parameters outside the per-particle birth loop.
+            float3 birthScale3 = settings.Space == ParticleSpace.World
+                ? (settings.ScalingMode == ParticleScalingMode.Hierarchy ? emitter.HierarchyScale3
+                    : settings.ScalingMode == ParticleScalingMode.Local ? emitter.LocalScale3 : new float3(1f))
+                : new float3(1f);
+            float birthScale = settings.Geometry == ParticleGeometry.Mesh
+                ? math.cmax(birthScale3)
+                : math.sqrt(math.max(0f, birthScale3.x * birthScale3.y));
+            bool preferUniformPage = settings.MaxParticles >= 16;
+            bool worldMeshRot = use3D && settings.Space == ParticleSpace.World && settings.Geometry == ParticleGeometry.Mesh && !settings.AlignToDirection;
+            quaternion worldMeshBaseRot = quaternion.identity;
+            if (worldMeshRot)
+            {
+                Vector3 colZ = placement.GetColumn(2);
+                Vector3 colY = placement.GetColumn(1);
+                if (colZ.sqrMagnitude > 1e-8f && colY.sqrMagnitude > 1e-8f)
+                    worldMeshBaseRot = math.normalize(quaternion.LookRotationSafe(colZ, colY));
+            }
+            bool useStartGrad = settings.UseStartColorGradient && emitter.Definition.HasStartColorTable;
+            bool useRandColor = !useStartGrad && settings.UseRandomStartColor;
+            float4 startColMin = useRandColor ? ColorVector(settings.StartColor) : default;
+            float4 startColMax = useRandColor ? ColorVector(settings.StartColorMax) : default;
+            float4 inheritColVec = hasInheritColor ? ColorVector(inherit.InheritColor) : new float4(1f, 1f, 1f, 1f);
+            bool hasAnyFlip = settings.FlipRotation > 0f || settings.FlipAxes != Vector3.zero;
+            bool hasBirthNotify = ParticleEventRaised != null || (settings.SubEmitters != null && settings.SubEmitters.Length > 0);
 
             MarkDrawGroupDirty(emitter.DrawGroupId);
 
@@ -899,64 +1178,128 @@ namespace BrgParticle
                 uint sequence = emitter.Sequence++;
                 uint seed = math.hash(new uint4(emitter.Effect.Seed, (uint)emitter.Index, sequence, 0xcc12afu));
                 var random = new Random(seed == 0 ? 1u : seed);
-                SampleShape(emitter.Definition, ref random, out var position, out var direction);
-                if (settings.RandomizeDirection > 0)
-                    direction = math.normalizesafe(math.lerp(direction, random.NextFloat3Direction(), settings.RandomizeDirection), direction);
-                float3 velocity = direction * random.NextFloat(settings.Speed.x, settings.Speed.y);
-                position = conversion.MultiplyPoint3x4(position);
-                velocity = (float3)conversion.MultiplyVector(velocity) + inheritVel;
-
-                float4 colorMul = new float4(1f, 1f, 1f, 1f);
-                if (settings.UseRandomStartColor)
+                SampleShape(emitter.Definition, ref random, i, used, isBurst, emitterNorm, out var position, out var direction);
+                if (settings.ShapeRandomPosition > 0f)
+                    position += random.NextFloat3Direction() * random.NextFloat(0f, settings.ShapeRandomPosition);
+                if (settings.RandomizeDirection > 0 && settings.Shape == EmissionShape.Cone)
                 {
-                    float t = random.NextFloat();
-                    colorMul = math.lerp(ColorVector(settings.StartColor), ColorVector(settings.StartColorMax), t);
-                    float4 baseC = ColorVector(settings.StartColor);
-                    colorMul = new float4(
-                        baseC.x > 1e-5f ? colorMul.x / baseC.x : 1f,
-                        baseC.y > 1e-5f ? colorMul.y / baseC.y : 1f,
-                        baseC.z > 1e-5f ? colorMul.z / baseC.z : 1f,
-                        baseC.w > 1e-5f ? colorMul.w / baseC.w : 1f);
+                    // Unity Cone ShapeModule randomizes direction within ConeAngle rather than over the full sphere.
+                    float coneRad = math.min(math.radians(settings.ConeAngle), 1.56f);
+                    float sinSign = settings.ShapeZForward ? -1f : 1f;
+                    float phi2 = random.NextFloat(0f, 2f * math.PI);
+                    float slope2 = math.sqrt(random.NextFloat()) * math.tan(coneRad);
+                    float3 coneRandDir = math.normalizesafe(new float3(math.cos(phi2) * slope2, 1f, sinSign * math.sin(phi2) * slope2), new float3(0f, 1f, 0f));
+                    direction = math.normalizesafe(math.lerp(direction, coneRandDir, settings.RandomizeDirection), direction);
                 }
-                if (hasInheritColor)
-                    colorMul *= ColorVector(inherit.InheritColor);
+                if (emitter.Definition.HasShapeTransform)
+                {
+                    position = emitter.Definition.ShapeTransform.MultiplyPoint3x4(position);
+                    direction = math.normalizesafe(emitter.Definition.ShapeTransform.MultiplyVector(direction), direction);
+                }
+                if (settings.ShapeSphericalDirection > 0f)
+                {
+                    float3 radial = position - (float3)settings.ShapeOffset;
+                    if (math.lengthsq(radial) > 1e-8f)
+                        direction = math.normalizesafe(math.lerp(direction, math.normalize(radial), settings.ShapeSphericalDirection), direction);
+                }
+                if (settings.RandomizeDirection > 0 && settings.Shape != EmissionShape.Cone)
+                    direction = math.normalizesafe(math.lerp(direction, random.NextFloat3Direction(), settings.RandomizeDirection), direction);
+                float baseSpeed = settings.UseStartSpeedCurve && emitter.Definition.HasEmitterCurves
+                    ? emitterCurve.StartSpeed
+                    : random.NextFloat(settings.Speed.x, settings.Speed.y);
+                float3 velocity = direction * baseSpeed;
+                position = conversion.MultiplyPoint3x4(position);
+                if (settings.ScalingMode == ParticleScalingMode.Shape)
+                {
+                    float3 rotatedDir = math.normalizesafe((float3)(conversion.rotation * (Vector3)direction), direction);
+                    velocity = rotatedDir * baseSpeed + inheritVel;
+                }
+                else
+                {
+                    velocity = (float3)conversion.MultiplyVector(velocity) + inheritVel;
+                }
 
-                float lifetime = hasInheritLife ? math.max(0.0001f, inherit.InheritLifetime) : random.NextFloat(settings.Lifetime.x, settings.Lifetime.y);
-                float size = random.NextFloat(settings.Size.x, settings.Size.y);
+                uint colorRG = 0x3C003C00u;
+                uint colorBA = 0x3C003C00u;
+                if (useStartGrad || useRandColor || hasInheritColor)
+                {
+                    float4 colorMul = new float4(1f, 1f, 1f, 1f);
+                    if (useStartGrad)
+                    {
+                        float gt = settings.StartColorRandomFromGradient ? random.NextFloat() : emitterNorm;
+                        colorMul = SampleStartColorTable(emitter.Definition.StartColorTable, gt);
+                    }
+                    else if (useRandColor)
+                    {
+                        colorMul = math.lerp(startColMin, startColMax, random.NextFloat());
+                    }
+                    if (hasInheritColor)
+                        colorMul *= inheritColVec;
+                    colorRG = SimNoise.PackHalf2(colorMul.x, colorMul.y);
+                    colorBA = SimNoise.PackHalf2(colorMul.z, colorMul.w);
+                }
+
+                byte flipFlags = 0;
+                if (hasAnyFlip)
+                {
+                    if (settings.FlipRotation > 0f && random.NextFloat() < settings.FlipRotation)
+                        flipFlags |= 1;
+                    if (settings.FlipAxes.x > 0f && random.NextFloat() < settings.FlipAxes.x)
+                        flipFlags |= 2;
+                    if (settings.FlipAxes.y > 0f && random.NextFloat() < settings.FlipAxes.y)
+                        flipFlags |= 4;
+                    if (settings.FlipAxes.z > 0f && random.NextFloat() < settings.FlipAxes.z)
+                        flipFlags |= 8;
+                }
+
+                float lifetime = hasInheritLife
+                    ? math.max(0.0001f, inherit.InheritLifetime)
+                    : (settings.UseStartLifetimeCurve && emitter.Definition.HasEmitterCurves
+                        ? math.max(0.0001f, emitterCurve.StartLifetime)
+                        : random.NextFloat(settings.Lifetime.x, settings.Lifetime.y));
+                float baseSize = settings.UseStartSizeCurve && emitter.Definition.HasEmitterCurves
+                    ? math.max(0.0001f, emitterCurve.StartSize)
+                    : random.NextFloat(settings.Size.x, settings.Size.y);
+                float size = baseSize * birthScale;
                 if (hasInheritSize) size *= inherit.InheritSize;
                 float angle = math.radians(random.NextFloat(settings.Angle.x, settings.Angle.y));
                 if (hasInheritRot) angle += inherit.InheritAngle;
 
                 float3 size3D = new float3(size, size, size);
-                quaternion rot3D = quaternion.RotateZ(angle);
-                if (use3D)
+                float3 euler3D = new float3(0f, 0f, angle);
+                quaternion baseRot3D = worldMeshBaseRot;
+                quaternion rot3D = quaternion.identity;
+                if (use3D && emitter.Needs3DWrite)
                 {
                     if (settings.Use3DStartSize)
                     {
-                        size3D = random.NextFloat3(settings.StartSize3DMin, settings.StartSize3DMax);
+                        size3D = random.NextFloat3(settings.StartSize3DMin, settings.StartSize3DMax) * birthScale3;
                         if (hasInheritSize) size3D *= inherit.InheritSize;
                         size = math.cmax(size3D);
+                    }
+                    else if (settings.Geometry == ParticleGeometry.Mesh || settings.Use3DSizeOverLifetime)
+                    {
+                        size3D = new float3(baseSize) * birthScale3;
+                        if (hasInheritSize) size3D *= inherit.InheritSize;
                     }
                     if (settings.Use3DStartRotation)
                     {
                         float3 deg = random.NextFloat3(settings.StartRotation3DMin, settings.StartRotation3DMax);
-                        rot3D = quaternion.EulerXYZ(math.radians(deg));
+                        euler3D = math.radians(deg);
                     }
-                    else if (settings.AlignToDirection && math.lengthsq(velocity) > 1e-8f)
-                    {
-                        rot3D = quaternion.LookRotationSafe(math.normalize(velocity), new float3(0, 1, 0));
-                    }
+                    if (settings.AlignToDirection && math.lengthsq(velocity) > 1e-8f)
+                        baseRot3D = quaternion.LookRotationSafe(math.normalize(velocity), new float3(0, 1, 0));
+                    rot3D = math.normalize(math.mul(baseRot3D, quaternion.EulerZXY(euler3D)));
                 }
 
                 var life = new ParticleLife
                 {
                     EmitterSlot = emitter.Slot, Id = ++nextParticleId, Sequence = sequence, Depth = depth,
                     Lifetime = lifetime, Size = size, Angle = angle, Random = random.NextFloat(),
-                    ColorRG = SimNoise.PackHalf2(colorMul.x, colorMul.y),
-                    ColorBA = SimNoise.PackHalf2(colorMul.z, colorMul.w)
+                    FlipFlags = flipFlags, ColorRG = colorRG, ColorBA = colorBA
                 };
 
-                int slot = particles.Allocate(emitter.DrawGroupId, position, velocity, in life, size3D, rot3D);
+                int slot = particles.Allocate(emitter.DrawGroupId, position, velocity, in life, size3D, rot3D, euler3D, baseRot3D, preferUniformPage);
                 if (slot < 0)
                 {
                     droppedParticles += (ulong)(used - i);
@@ -965,15 +1308,90 @@ namespace BrgParticle
                 OnParticleBirth(emitter, slot);
                 emitter.Alive++;
                 emitter.Effect.Alive++;
-                Notify(emitter, ParticleEventType.Birth, emitter.SimulationMatrix.MultiplyPoint3x4(position), life);
+                if (hasBirthNotify)
+                    Notify(emitter, ParticleEventType.Birth, emitter.SimulationMatrix.MultiplyPoint3x4(position), life);
             }
         }
 
-        private static void SampleShape(CompiledEmitter emitter, ref Random rng, out float3 position, out float3 direction)
+        private static float EmitterNormalizedTime(RuntimeEmitter emitter)
+        {
+            var settings = emitter.Settings;
+            double activeAge = Math.Max(0.0, emitter.Time - settings.StartDelay);
+            if (settings.Duration <= 1e-4f)
+                return 0f;
+            float norm = (float)(activeAge / settings.Duration);
+            return settings.Loop ? math.frac(norm) : math.saturate(norm);
+        }
+
+        private static float4 SampleStartColorTable(float4[] table, float t)
+        {
+            int n = table.Length;
+            float sample = math.saturate(t) * (n - 1);
+            int idx = (int)sample;
+            return math.lerp(table[idx], table[math.min(idx + 1, n - 1)], sample - idx);
+        }
+
+        private static EmitterCurveSample SampleEmitterCurves(EmitterCurveSample[] table, float t)
+        {
+            int n = table.Length;
+            float sample = math.saturate(t) * (n - 1);
+            int idx = (int)sample;
+            int next = math.min(idx + 1, n - 1);
+            float w = sample - idx;
+            return new EmitterCurveSample
+            {
+                RateOverTime = math.lerp(table[idx].RateOverTime, table[next].RateOverTime, w),
+                StartSize = math.lerp(table[idx].StartSize, table[next].StartSize, w),
+                StartSpeed = math.lerp(table[idx].StartSpeed, table[next].StartSpeed, w),
+                StartLifetime = math.lerp(table[idx].StartLifetime, table[next].StartLifetime, w)
+            };
+        }
+
+        private static float SampleShapeArcPhi(ParticleEmitterSettings settings, ref Random rng, int index, int batchCount, bool isBurst, float emitterNorm)
+        {
+            float arc = settings.ShapeArc > 0f ? math.radians(settings.ShapeArc) : 2f * math.PI;
+            float phi;
+            switch (settings.ShapeArcMode)
+            {
+                case ShapeArcMode.BurstSpread:
+                    if (isBurst && batchCount > 1)
+                        phi = arc >= 2f * math.PI - 1e-4f ? arc * (index / (float)batchCount) : arc * (index / (float)(batchCount - 1));
+                    else if (isBurst)
+                        phi = 0f;
+                    else
+                        phi = rng.NextFloat(0f, arc);
+                    break;
+                case ShapeArcMode.Loop:
+                    phi = math.frac(emitterNorm) * arc;
+                    break;
+                case ShapeArcMode.PingPong:
+                {
+                    float u = math.frac(emitterNorm * 2f);
+                    float pp = math.frac(emitterNorm) < 0.5f ? u : 1f - u;
+                    phi = pp * arc;
+                    break;
+                }
+                default:
+                    phi = rng.NextFloat(0f, arc);
+                    break;
+            }
+            if (settings.ShapeArcSpread > 0f)
+            {
+                float step = settings.ShapeArcSpread * arc;
+                if (step > 1e-4f)
+                    phi = math.floor(phi / step) * step;
+            }
+            return phi;
+        }
+
+        private static void SampleShape(CompiledEmitter emitter, ref Random rng, int particleIndex, int batchCount,
+            bool isBurst, float emitterNorm, out float3 position, out float3 direction)
         {
             var settings = emitter.Settings;
             position = float3.zero;
             direction = new float3(0, 1, 0);
+            float sinSign = settings.ShapeZForward ? -1f : 1f;
+            float thickness = settings.ShapeEmitFrom == ParticleShapeEmitFrom.Shell ? 0f : math.saturate(settings.ShapeRadiusThickness);
             switch (settings.Shape)
             {
                 case EmissionShape.Box:
@@ -989,46 +1407,69 @@ namespace BrgParticle
                     {
                         position = rng.NextFloat3(-.5f, .5f) * (float3)settings.ShapeSize;
                     }
+                    direction = new float3(0, 0, 1);
+                    break;
+
+                case EmissionShape.BoxEdge:
+                {
+                    int axis = rng.NextInt(0, 3);
+                    float3 p = new float3(rng.NextFloat() < .5f ? -.5f : .5f, rng.NextFloat() < .5f ? -.5f : .5f, rng.NextFloat() < .5f ? -.5f : .5f);
+                    p[axis] = rng.NextFloat(-.5f, .5f);
+                    position = p * (float3)settings.ShapeSize;
+                    direction = new float3(0, 0, 1);
+                    break;
+                }
+
+                case EmissionShape.Rectangle:
+                    position = new float3((rng.NextFloat() - .5f) * settings.ShapeSize.x, (rng.NextFloat() - .5f) * settings.ShapeSize.y, 0f);
+                    direction = new float3(0, 0, 1);
                     break;
 
                 case EmissionShape.Sphere:
+                {
                     direction = rng.NextFloat3Direction();
-                    float sr = settings.ShapeEmitFrom == ParticleShapeEmitFrom.Shell ? 1f : math.pow(rng.NextFloat(), 1f / 3f);
+                    float inner = 1f - thickness;
+                    float sr = thickness <= 0f ? 1f : math.pow(math.lerp(inner * inner * inner, 1f, rng.NextFloat()), 1f / 3f);
                     position = direction * sr * (float3)settings.ShapeSize * .5f;
                     break;
+                }
 
                 case EmissionShape.Hemisphere:
+                {
                     direction = rng.NextFloat3Direction();
                     direction.y = math.abs(direction.y);
-                    float hr = settings.ShapeEmitFrom == ParticleShapeEmitFrom.Shell ? 1f : math.pow(rng.NextFloat(), 1f / 3f);
+                    float inner = 1f - thickness;
+                    float hr = thickness <= 0f ? 1f : math.pow(math.lerp(inner * inner * inner, 1f, rng.NextFloat()), 1f / 3f);
                     position = direction * hr * (float3)settings.ShapeSize * .5f;
                     break;
+                }
 
                 case EmissionShape.Cone:
                 {
-                    float angle = math.radians(settings.ConeAngle);
-                    float cos = rng.NextFloat(math.cos(angle), 1);
-                    float sin = math.sqrt(math.max(0f, 1 - cos * cos));
-                    float arc = settings.ShapeArc > 0 ? math.radians(settings.ShapeArc) : 2f * math.PI;
-                    float phi = rng.NextFloat(0, arc);
-                    direction = new float3(math.cos(phi) * sin, cos, math.sin(phi) * sin);
+                    float angle = math.min(math.radians(settings.ConeAngle), 1.56f);
+                    float phi = SampleShapeArcPhi(settings, ref rng, particleIndex, batchCount, isBurst, emitterNorm);
+                    float inner = 1f - thickness;
+                    float radialU = thickness <= 0f ? 1f : math.sqrt(math.lerp(inner * inner, 1f, rng.NextFloat()));
+                    float slope = radialU * math.tan(angle);
+                    float sPhi = sinSign * math.sin(phi);
+                    float cPhi = math.cos(phi);
+                    direction = math.normalizesafe(new float3(cPhi * slope, 1f, sPhi * slope), new float3(0, 1, 0));
                     if (settings.ShapeRadius > 0 || settings.ShapeLength > 0)
                     {
-                        float r = settings.ShapeEmitFrom == ParticleShapeEmitFrom.Shell
-                            ? settings.ShapeRadius : math.sqrt(rng.NextFloat()) * settings.ShapeRadius;
+                        float r = radialU * settings.ShapeRadius;
                         float h = rng.NextFloat() * settings.ShapeLength;
-                        position = new float3(math.cos(phi) * r, 0f, math.sin(phi) * r) + direction * h;
+                        position = new float3(cPhi * r, 0f, sPhi * r) + direction * h;
                     }
                     break;
                 }
 
                 case EmissionShape.Circle:
                 {
-                    float arc = settings.ShapeArc > 0 ? math.radians(settings.ShapeArc) : 2f * math.PI;
-                    float phi = rng.NextFloat(0, arc);
+                    float phi = SampleShapeArcPhi(settings, ref rng, particleIndex, batchCount, isBurst, emitterNorm);
                     float rad = settings.ShapeRadius > 0 ? settings.ShapeRadius : settings.ShapeSize.x * 0.5f;
-                    float r = settings.ShapeEmitFrom == ParticleShapeEmitFrom.Shell ? rad : math.sqrt(rng.NextFloat()) * rad;
-                    direction = new float3(math.cos(phi), 0f, math.sin(phi));
+                    float inner = 1f - thickness;
+                    float r = (thickness <= 0f ? 1f : math.sqrt(math.lerp(inner * inner, 1f, rng.NextFloat()))) * rad;
+                    direction = new float3(math.cos(phi), 0f, sinSign * math.sin(phi));
                     position = direction * r;
                     break;
                 }
@@ -1042,11 +1483,11 @@ namespace BrgParticle
                 {
                     float major = settings.ShapeRadius > 0 ? settings.ShapeRadius : settings.ShapeSize.x * 0.5f;
                     float minor = settings.DonutRadius;
-                    float arc = settings.ShapeArc > 0 ? math.radians(settings.ShapeArc) : 2f * math.PI;
-                    float u = rng.NextFloat(0, arc);
+                    float u = SampleShapeArcPhi(settings, ref rng, particleIndex, batchCount, isBurst, emitterNorm);
                     float v = rng.NextFloat(0, 2f * math.PI);
-                    float tubeR = settings.ShapeEmitFrom == ParticleShapeEmitFrom.Shell ? minor : math.sqrt(rng.NextFloat()) * minor;
-                    float3 radial = new float3(math.cos(u), 0f, math.sin(u));
+                    float inner = 1f - thickness;
+                    float tubeR = (thickness <= 0f ? 1f : math.sqrt(math.lerp(inner * inner, 1f, rng.NextFloat()))) * minor;
+                    float3 radial = new float3(math.cos(u), 0f, sinSign * math.sin(u));
                     float3 tubeDir = radial * math.cos(v) + new float3(0f, math.sin(v), 0f);
                     position = radial * major + tubeDir * tubeR;
                     direction = math.normalizesafe(tubeDir, new float3(0, 1, 0));
@@ -1080,7 +1521,7 @@ namespace BrgParticle
             for (int i = 0; i < links.Length; i++)
             {
                 var link = links[i];
-                if (link.Event != type)
+                if (link.Event != type || link.Count <= 0)
                     continue;
                 if (link.EffectiveProbability < 1f)
                 {
@@ -1097,8 +1538,13 @@ namespace BrgParticle
                 Color inheritColor = Color.white;
                 if ((link.Inherit & ParticleSubEmitterInherit.Color) != 0)
                 {
-                    var curve = BurstParticleSimulator.Sample(curves.AsArray(), emitter.Definition.CurveOffset, life.Age / life.Lifetime);
-                    float4 c = curve.Color * ColorVector(emitter.Settings.StartColor * emitter.Effect.Tint);
+                    var curve = BurstParticleSimulator.Sample(curves.AsArray(), emitter.Definition.CurveOffset, life.Age / math.max(1e-4f, life.Lifetime));
+                    float4 lifeMul = new float4(math.f16tof32(life.ColorRG & 0xFFFFu), math.f16tof32(life.ColorRG >> 16),
+                                                math.f16tof32(life.ColorBA & 0xFFFFu), math.f16tof32(life.ColorBA >> 16));
+                    float4 baseStart = (emitter.Settings.UseRandomStartColor || emitter.Settings.UseStartColorGradient)
+                        ? new float4(1f, 1f, 1f, 1f)
+                        : ColorVector(emitter.Settings.StartColor);
+                    float4 c = curve.Color * lifeMul * baseStart * ColorVector(emitter.Effect.Tint * emitter.AnimationTint);
                     inheritColor = new Color(c.x, c.y, c.z, c.w);
                 }
                 nextEvents.Add(new DeferredSpawn
@@ -1113,6 +1559,139 @@ namespace BrgParticle
                     InheritAngle = life.Angle,
                     InheritLifetime = life.Lifetime
                 });
+            }
+        }
+
+        private void TickContinuousBirthSubEmitters(float dt, EffectInstance only)
+        {
+            if (dt <= 0f)
+                return;
+            bool anyContinuous = false;
+            for (int pIdx = 0; pIdx < priorityOrder.Count; pIdx++)
+            {
+                var em = emitters[priorityOrder[pIdx]];
+                if (em.Alive <= 0 || em.Effect.Paused || (only != null && em.Effect != only))
+                    continue;
+                var links = em.Settings.SubEmitters;
+                if (links == null || links.Length == 0)
+                    continue;
+                for (int k = 0; k < links.Length; k++)
+                {
+                    if (links[k].Event != ParticleEventType.Birth)
+                        continue;
+                    var tgt = em.Effect.Emitters[links[k].EmitterIndex].Settings;
+                    if (tgt.Rate > 0f || tgt.RateOverDistance > 0f || tgt.UseRateOverTimeCurve)
+                    {
+                        anyContinuous = true;
+                        break;
+                    }
+                }
+                if (anyContinuous)
+                    break;
+            }
+            if (!anyContinuous)
+                return;
+
+            var curveSamples = curves.AsArray();
+            for (int pIdx = particles.ActivePages.Length - 1; pIdx >= 0; pIdx--)
+            {
+                int page = particles.ActivePages[pIdx];
+                int baseSlot = page * ParticlePagePool.PageSize;
+                int count = particles.PageCounts[page];
+                for (int local = 0; local < count; local++)
+                {
+                    int slot = baseSlot + local;
+                    var life = particles.Life[slot];
+                    var emitter = emitters[life.EmitterSlot];
+                    var effect = emitter.Effect;
+                    if (effect.Paused || (only != null && effect != only))
+                        continue;
+                    var links = emitter.Settings.SubEmitters;
+                    if (links == null || links.Length == 0)
+                        continue;
+                    int depth = life.Depth + 1;
+                    if (depth > budget.SubEmitterDepth)
+                        continue;
+
+                    Vector3 worldPos = WorldPosition(emitter, slot);
+                    Vector3 prevWorldPos = emitter.SimulationMatrix.MultiplyPoint3x4(particles.Previous[slot]);
+                    float moved = Vector3.Distance(worldPos, prevWorldPos);
+
+                    for (int li = 0; li < links.Length; li++)
+                    {
+                        var link = links[li];
+                        if (link.Event != ParticleEventType.Birth)
+                            continue;
+                        var target = effect.Emitters[link.EmitterIndex];
+                        var ts = target.Settings;
+                        if (ts.Rate <= 0f && ts.RateOverDistance <= 0f && !ts.UseRateOverTimeCurve)
+                            continue;
+
+                        float subSpeed = math.max(0f, ts.SimulationSpeed) * effect.Speed;
+                        float subAge = life.Age * subSpeed;
+                        if (subAge < ts.StartDelay)
+                            continue;
+                        float activeAge = subAge - ts.StartDelay;
+                        if (!ts.Loop && activeAge > ts.Duration)
+                            continue;
+
+                        if (link.EffectiveProbability < 1f)
+                        {
+                            uint probSeed = math.hash(new uint4((uint)life.Id, (uint)li, 0x7A31u, effect.Seed));
+                            if (new Random(probSeed == 0 ? 1u : probSeed).NextFloat() > link.EffectiveProbability)
+                                continue;
+                        }
+
+                        float rate = ts.Rate;
+                        if (ts.UseRateOverTimeCurve && target.Definition.HasEmitterCurves && ts.Duration > 1e-4f)
+                        {
+                            float norm = ts.Loop ? math.frac(activeAge / ts.Duration) : math.saturate(activeAge / ts.Duration);
+                            rate = math.max(0f, SampleEmitterCurves(target.Definition.EmitterCurves, norm).RateOverTime);
+                        }
+                        float expected = (rate * dt * subSpeed + ts.RateOverDistance * moved) * effect.Rate * target.AnimationRate;
+                        if (expected <= 1e-6f)
+                            continue;
+
+                        int emitCnt = (int)math.floor(expected);
+                        float frac = expected - emitCnt;
+                        if (frac > 1e-6f)
+                        {
+                            uint tickHash = math.hash(new uint4((uint)life.Id, (uint)li, (uint)(life.Age * 1000f) ^ (uint)target.Sequence, effect.Seed));
+                            if (new Random(tickHash == 0 ? 1u : tickHash).NextFloat() < frac)
+                                emitCnt++;
+                        }
+                        if (emitCnt <= 0)
+                            continue;
+
+                        Color inheritColor = Color.white;
+                        if ((link.Inherit & ParticleSubEmitterInherit.Color) != 0)
+                        {
+                            var curve = BurstParticleSimulator.Sample(curveSamples, emitter.Definition.CurveOffset, life.Age / math.max(1e-4f, life.Lifetime));
+                            float4 lifeMul = new float4(math.f16tof32(life.ColorRG & 0xFFFFu), math.f16tof32(life.ColorRG >> 16),
+                                                        math.f16tof32(life.ColorBA & 0xFFFFu), math.f16tof32(life.ColorBA >> 16));
+                            float4 baseStart = (emitter.Settings.UseRandomStartColor || emitter.Settings.UseStartColorGradient)
+                                ? new float4(1f, 1f, 1f, 1f)
+                                : ColorVector(emitter.Settings.StartColor);
+                            float4 c = curve.Color * lifeMul * baseStart * ColorVector(effect.Tint * emitter.AnimationTint);
+                            inheritColor = new Color(c.x, c.y, c.z, c.w);
+                        }
+
+                        var req = new DeferredSpawn
+                        {
+                            Target = target,
+                            Count = emitCnt,
+                            Position = worldPos,
+                            Depth = depth,
+                            InheritFlags = link.Inherit,
+                            InheritColor = inheritColor,
+                            InheritSize = life.Size,
+                            InheritAngle = life.Angle,
+                            InheritLifetime = life.Lifetime
+                        };
+                        UpdateTransform(target, 0f);
+                        Emit(target, emitCnt, worldPos, depth, true, in req);
+                    }
+                }
             }
         }
 
@@ -1177,10 +1756,39 @@ namespace BrgParticle
             }
         }
 
-        private static bool UpdateTransform(RuntimeEmitter emitter, float dt)
+        private static Matrix4x4 FastInverseAffine(in Matrix4x4 m)
+        {
+            float c00 = m.m11 * m.m22 - m.m12 * m.m21;
+            float c01 = m.m12 * m.m20 - m.m10 * m.m22;
+            float c02 = m.m10 * m.m21 - m.m11 * m.m20;
+            float det = m.m00 * c00 + m.m01 * c01 + m.m02 * c02;
+            if (math.abs(det) < 1e-12f)
+                return m.inverse;
+            float invDet = 1f / det;
+
+            Matrix4x4 inv;
+            inv.m00 = c00 * invDet;
+            inv.m01 = (m.m02 * m.m21 - m.m01 * m.m22) * invDet;
+            inv.m02 = (m.m01 * m.m12 - m.m02 * m.m11) * invDet;
+            inv.m10 = c01 * invDet;
+            inv.m11 = (m.m00 * m.m22 - m.m02 * m.m20) * invDet;
+            inv.m12 = (m.m02 * m.m10 - m.m00 * m.m12) * invDet;
+            inv.m20 = c02 * invDet;
+            inv.m21 = (m.m01 * m.m20 - m.m00 * m.m21) * invDet;
+            inv.m22 = (m.m00 * m.m11 - m.m01 * m.m10) * invDet;
+
+            float tx = m.m03, ty = m.m13, tz = m.m23;
+            inv.m03 = -(inv.m00 * tx + inv.m01 * ty + inv.m02 * tz);
+            inv.m13 = -(inv.m10 * tx + inv.m11 * ty + inv.m12 * tz);
+            inv.m23 = -(inv.m20 * tx + inv.m21 * ty + inv.m22 * tz);
+            inv.m30 = 0f; inv.m31 = 0f; inv.m32 = 0f; inv.m33 = 1f;
+            return inv;
+        }
+
+        private static bool UpdateTransform(RuntimeEmitter emitter, float dt, bool refreshFollow = true)
         {
             var effect = emitter.Effect;
-            if (effect.Follow != null)
+            if (refreshFollow && effect.Follow != null)
                 effect.Matrix = effect.Follow.localToWorldMatrix;
             var root = emitter.AnimationAnchor != null ? emitter.AnimationAnchor.localToWorldMatrix : effect.Matrix;
             var parameters = emitter.AnimationParameters;
@@ -1200,9 +1808,9 @@ namespace BrgParticle
             }
 
             emitter.LastRootMatrix = root;
-            emitter.TransformCached = true;
+            emitter.TransformCached = !emitter.HasPreviousPosition || dt > 1e-6f;
             emitter.EmitterMatrix = root * emitter.Definition.LocalTransform;
-            Vector3 currentPos = emitter.EmitterMatrix.GetColumn(3);
+            Vector3 currentPos = new Vector3(emitter.EmitterMatrix.m03, emitter.EmitterMatrix.m13, emitter.EmitterMatrix.m23);
             if (emitter.HasPreviousPosition && dt > 1e-6f)
             {
                 Vector3 delta = currentPos - emitter.PreviousPosition;
@@ -1214,37 +1822,68 @@ namespace BrgParticle
                 emitter.FrameMovedDistance = 0f;
                 emitter.EmitterVelocity = Vector3.zero;
             }
-            if (!emitter.HasPreviousPosition || dt > 0f)
+            if (!emitter.HasPreviousPosition || dt > 1e-6f)
             {
                 emitter.PreviousPosition = currentPos;
                 emitter.HasPreviousPosition = true;
             }
 
+            emitter.HierarchyScale3 = AxisScales(emitter.EmitterMatrix);
+            emitter.HierarchyScale = math.cmax(emitter.HierarchyScale3);
+            if (settings.ScalingMode == ParticleScalingMode.Local)
+            {
+                Transform localTransform = emitter.AnimationAnchor != null ? emitter.AnimationAnchor : effect.Follow;
+                emitter.LocalScale3 = localTransform != null ? math.abs((float3)localTransform.localScale) : new float3(1f);
+                emitter.LocalScale = math.cmax(emitter.LocalScale3);
+            }
+            else
+            {
+                emitter.LocalScale3 = new float3(1f);
+                emitter.LocalScale = 1f;
+            }
+
+            bool needLocalTrailInverse = settings.Trail != null && settings.Trail.Mode != ParticleTrailMode.Off && !settings.Trail.WorldSpace;
             if (settings.Space == ParticleSpace.World)
             {
                 emitter.SimulationMatrix = Matrix4x4.identity;
                 emitter.InverseSimulation = Matrix4x4.identity;
+                emitter.SimulationScale3 = new float3(1f);
                 emitter.SimulationScale = 1f;
                 emitter.SimulationRotation = Quaternion.identity;
-                emitter.InverseEmitterMatrix = settings.Trail != null && settings.Trail.Mode != ParticleTrailMode.Off && !settings.Trail.WorldSpace
-                    ? emitter.EmitterMatrix.inverse
-                    : Matrix4x4.identity;
+                emitter.InverseEmitterMatrix = needLocalTrailInverse ? FastInverseAffine(in emitter.EmitterMatrix) : Matrix4x4.identity;
             }
             else
             {
-                emitter.SimulationMatrix = settings.Space == ParticleSpace.Local
-                    ? emitter.EmitterMatrix
-                    : (effect.CustomSpace != null ? effect.CustomSpace.localToWorldMatrix : effect.Matrix);
-                emitter.InverseSimulation = emitter.SimulationMatrix.inverse;
-                emitter.SimulationScale = MaxAxisScale(emitter.SimulationMatrix);
+                if (settings.Space == ParticleSpace.Local)
+                {
+                    if (settings.ScalingMode == ParticleScalingMode.Shape)
+                        emitter.SimulationMatrix = Matrix4x4.TRS(currentPos, emitter.EmitterMatrix.rotation, Vector3.one);
+                    else if (settings.ScalingMode == ParticleScalingMode.Local)
+                        emitter.SimulationMatrix = Matrix4x4.TRS(currentPos, emitter.EmitterMatrix.rotation, (Vector3)emitter.LocalScale3);
+                    else
+                        emitter.SimulationMatrix = emitter.EmitterMatrix;
+                }
+                else
+                {
+                    emitter.SimulationMatrix = effect.CustomSpace != null ? effect.CustomSpace.localToWorldMatrix : effect.Matrix;
+                }
+                emitter.InverseSimulation = FastInverseAffine(in emitter.SimulationMatrix);
+                emitter.SimulationScale3 = settings.ScalingMode == ParticleScalingMode.Shape
+                    ? new float3(1f)
+                    : (settings.ScalingMode == ParticleScalingMode.Local
+                        ? emitter.LocalScale3
+                        : (settings.Space == ParticleSpace.Local ? emitter.HierarchyScale3 : AxisScales(emitter.SimulationMatrix)));
+                emitter.SimulationScale = settings.Geometry == ParticleGeometry.Mesh
+                    ? math.cmax(emitter.SimulationScale3)
+                    : math.sqrt(math.max(0f, emitter.SimulationScale3.x * emitter.SimulationScale3.y));
                 emitter.SimulationRotation = emitter.SimulationMatrix.rotation;
                 emitter.InverseEmitterMatrix = settings.Space == ParticleSpace.Local
                     ? emitter.InverseSimulation
-                    : (settings.Trail != null && settings.Trail.Mode != ParticleTrailMode.Off && !settings.Trail.WorldSpace
-                        ? emitter.EmitterMatrix.inverse
-                        : Matrix4x4.identity);
+                    : (needLocalTrailInverse ? FastInverseAffine(in emitter.EmitterMatrix) : Matrix4x4.identity);
             }
-            emitter.WorldAxis = emitter.EmitterMatrix.MultiplyVector(settings.Axis).normalized;
+            emitter.WorldAxis = emitter.GeometryExtent >= 0f && settings.Geometry == ParticleGeometry.AxialBillboard
+                ? emitter.EmitterMatrix.MultiplyVector(settings.Axis).normalized
+                : settings.Axis;
             return true;
         }
 
@@ -1262,18 +1901,34 @@ namespace BrgParticle
         {
             ClearOtherPaths(effect);
             ClearTrails(effect);
-            for (int pIdx = particles.ActivePages.Length - 1; pIdx >= 0 && effect.Alive > 0; pIdx--)
+            if (effect.Alive > 0)
             {
-                int page = particles.ActivePages[pIdx];
-                int baseSlot = page * ParticlePagePool.PageSize;
-                for (int local = particles.PageCounts[page] - 1; local >= 0 && effect.Alive > 0; local--)
+                // Scan ONLY pages belonging to this effect's draw groups instead of all active pages in the world!
+                for (int ei = 0; ei < effect.EmitterCount && effect.Alive > 0; ei++)
                 {
-                    int slot = baseSlot + local;
-                    var emitter = emitters[particles.Life[slot].EmitterSlot];
-                    if (emitter.Effect != effect)
+                    var em = effect.Emitters[ei];
+                    if (em.Alive <= 0)
                         continue;
-                    OnParticleDeath(emitter, slot);
-                    FreeParticle(emitter, page, local);
+                    var pages = particles.GetGroupPages(em.DrawGroupId);
+                    if (pages == null)
+                        continue;
+                    for (int pIdx = pages.Count - 1; pIdx >= 0 && em.Alive > 0; pIdx--)
+                    {
+                        int page = pages[pIdx];
+                        int uniform = particles.PageUniformEmitter[page];
+                        if (uniform >= 0 && uniform != em.Slot)
+                            continue;
+                        int baseSlot = page * ParticlePagePool.PageSize;
+                        for (int local = particles.PageCounts[page] - 1; local >= 0 && em.Alive > 0; local--)
+                        {
+                            int slot = baseSlot + local;
+                            var owner = emitters[particles.Life[slot].EmitterSlot];
+                            if (owner.Effect != effect)
+                                continue;
+                            OnParticleDeath(owner, slot);
+                            FreeParticle(owner, page, local);
+                        }
+                    }
                 }
             }
             for (int i = dueEvents.Count - 1; i >= 0; i--)
@@ -1286,14 +1941,31 @@ namespace BrgParticle
             for (int i = 0; i < effect.EmitterCount; i++)
             {
                 var emitter = effect.Emitters[i];
-                if (ecsWorld.IsCreated)
-                    ecsWorld.EntityManager.DestroyEntity(emitter.Entity);
-                priorityOrder.Remove(emitter.Slot);
+                // O(1) swap-back removal from priorityOrder (eliminates O(E) linear scan + shift per emitter!).
+                int pIdx = emitter.PriorityIndex;
+                if ((uint)pIdx < (uint)priorityOrder.Count && priorityOrder[pIdx] == emitter.Slot)
+                {
+                    int lastIdx = priorityOrder.Count - 1;
+                    if (pIdx != lastIdx)
+                    {
+                        int swappedSlot = priorityOrder[lastIdx];
+                        priorityOrder[pIdx] = swappedSlot;
+                        emitters[swappedSlot].PriorityIndex = pIdx;
+                        if (nonZeroPriorityCount > 0)
+                            sortDirty = true;
+                    }
+                    priorityOrder.RemoveAt(lastIdx);
+                }
+                if (emitter.Settings.Priority != 0)
+                    nonZeroPriorityCount = Math.Max(0, nonZeroPriorityCount - 1);
+                if (emitter.HasContinuousSubEmitter)
+                    continuousSubEmitterCount = Math.Max(0, continuousSubEmitterCount - 1);
                 if ((emitter.Settings.Trail?.Mode ?? ParticleTrailMode.Off) != ParticleTrailMode.Off)
                     trailEmitterCount--;
                 if (!emitter.Definition.StaticAppearance && (uint)emitter.DrawGroupId < (uint)drawGroupList.Count)
                     drawGroupList[emitter.DrawGroupId].DynamicEmitters = Math.Max(0, drawGroupList[emitter.DrawGroupId].DynamicEmitters - 1);
                 MarkDrawGroupDirty(emitter.DrawGroupId);
+                particles.OnEmitterReleased(emitter.Slot);
                 emitters[emitter.Slot] = null;
                 availableEmitters.Push(emitter.Slot);
                 emitter.Effect = null;
@@ -1303,8 +1975,22 @@ namespace BrgParticle
                 emitterPool.Push(emitter);
                 effect.Emitters[i] = null;
             }
+            if (effect.Baked != null)
+                activeBakedCount = Math.Max(0, activeBakedCount - 1);
             effects[effect.Handle.Slot] = null;
-            activeEffects.Remove(effect.Handle.Slot);
+            // O(1) swap-back removal from activeEffects!
+            int aIdx = effect.ActiveIndex;
+            if ((uint)aIdx < (uint)activeEffects.Count && activeEffects[aIdx] == effect.Handle.Slot)
+            {
+                int lastA = activeEffects.Count - 1;
+                if (aIdx != lastA)
+                {
+                    int swappedEffectSlot = activeEffects[lastA];
+                    activeEffects[aIdx] = swappedEffectSlot;
+                    effects[swappedEffectSlot].ActiveIndex = aIdx;
+                }
+                activeEffects.RemoveAt(lastA);
+            }
             availableEffects.Push(effect.Handle.Slot);
             effect.Follow = null;
             effect.CustomSpace = null;
@@ -1354,14 +2040,32 @@ namespace BrgParticle
                         continue;
                     var emitter = emitters[life.EmitterSlot];
                     var settings = emitter.Settings;
+                    if (forRendering && !settings.RenderParticles)
+                        continue;
                     float age = life.Age / life.Lifetime;
                     var curve = BurstParticleSimulator.Sample(samples, emitter.Definition.CurveOffset, age);
+                    float curveSize = curve.Size;
+                    float4 curveColor = curve.Color;
+                    float curveAngle = curve.Angle;
+                    if (emitter.ExtendedCurveOffset >= 0 &&
+                        (settings.UseRandomSizeOverLifetime || settings.UseRandomColorOverLifetime || settings.UseRandomRotationOverLifetime))
+                    {
+                        var ext = BurstParticleSimulator.SampleExtended(extendedCurves.AsArray(), emitter.ExtendedCurveOffset, age);
+                        if (settings.UseRandomSizeOverLifetime)
+                            curveSize = math.lerp(curveSize, ext.SizeMax, life.Random);
+                        if (settings.UseRandomColorOverLifetime)
+                            curveColor = math.lerp(curveColor, ext.ColorMax, life.Random);
+                        if (settings.UseRandomRotationOverLifetime)
+                            curveAngle = math.lerp(curveAngle, ext.AngleMax, life.Random);
+                    }
                     var position = WorldPosition(emitter, slot);
-                    float size = life.Size * Mathf.Max(0, curve.Size) * emitter.SimulationScale * emitter.AnimationSize;
+                    float size = life.Size * Mathf.Max(0, curveSize) * emitter.SimulationScale * emitter.AnimationSize;
                     float4 mul = new float4(math.f16tof32(life.ColorRG & 0xFFFFu), math.f16tof32(life.ColorRG >> 16),
                                             math.f16tof32(life.ColorBA & 0xFFFFu), math.f16tof32(life.ColorBA >> 16));
-                    Vector4 color = curve.Color * mul * ColorVector(settings.StartColor * emitter.Effect.Tint * emitter.AnimationTint);
-                    float angle = settings.UseAngularVelocity ? life.Angle : life.Angle + curve.Angle;
+                    float4 baseStartColor = (settings.UseRandomStartColor || settings.UseStartColorGradient) ? new float4(1f, 1f, 1f, 1f) : ColorVector(settings.StartColor);
+                    Vector4 color = curveColor * mul * baseStartColor * ColorVector(emitter.Effect.Tint * emitter.AnimationTint);
+                    float angSign = (life.FlipFlags & 1) != 0 ? -1f : 1f;
+                    float angle = settings.UseAngularVelocity ? life.Angle : life.Angle + curveAngle * angSign;
                     var start = new Vector4(position.x, position.y, position.z, size);
                     var extra = new Vector4(angle, Mathf.Clamp01(age), (int)settings.Geometry, life.Random);
                     if (forRendering && settings.Geometry == ParticleGeometry.Billboard)
@@ -1374,10 +2078,14 @@ namespace BrgParticle
                         continue;
                     }
                     var velocity = emitter.SimulationMatrix.MultiplyVector(particles.Velocities[slot]);
+                    bool applySimRot = settings.RenderAlignment != ParticleRenderAlignment.World
+                        && settings.RenderAlignment != ParticleRenderAlignment.View
+                        && settings.RenderAlignment != ParticleRenderAlignment.Facing;
+                    Quaternion localRot = particles.Has3DColumns
+                        ? (Quaternion)particles.Rotation3D[slot]
+                        : Quaternion.AngleAxis(angle * Mathf.Rad2Deg, Vector3.forward);
                     var rotation = settings.Geometry == ParticleGeometry.Mesh
-                        ? (particles.Has3DColumns
-                            ? emitter.SimulationRotation * (Quaternion)particles.Rotation3D[slot]
-                            : emitter.SimulationRotation * Quaternion.AngleAxis(angle * Mathf.Rad2Deg, Vector3.forward))
+                        ? (applySimRot ? emitter.SimulationRotation * localRot : localRot)
                         : Quaternion.identity;
                     var axis = emitter.WorldAxis;
                     var sample = new RenderSample
@@ -1395,9 +2103,12 @@ namespace BrgParticle
             }
         }
 
-        internal static float MaxAxisScale(Matrix4x4 matrix) =>
-            Mathf.Max(((Vector3)matrix.GetColumn(0)).magnitude,
-                Mathf.Max(((Vector3)matrix.GetColumn(1)).magnitude, ((Vector3)matrix.GetColumn(2)).magnitude));
+        internal static float3 AxisScales(Matrix4x4 matrix) => new float3(
+            ((Vector3)matrix.GetColumn(0)).magnitude,
+            ((Vector3)matrix.GetColumn(1)).magnitude,
+            ((Vector3)matrix.GetColumn(2)).magnitude);
+
+        internal static float MaxAxisScale(Matrix4x4 matrix) => math.cmax(AxisScales(matrix));
 
         public ParticleStats GetStats()
         {

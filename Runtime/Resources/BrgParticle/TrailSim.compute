@@ -381,6 +381,8 @@ uint3 PackTrack(uint id)
             width = max(0.0, cWidth * halfBaseWidth);
             col = UnpackHalf4Gpu(sample.colorHalf4) * cColor * e.tint;
         }
+        if ((e.flags & 16u) != 0u)
+            col = SrgbToLinearPreserveHdrGpu(col);
         float radius = width * miter;
         minimum = min(minimum, position - radius);
         maximum = max(maximum, position + radius);

@@ -36,6 +36,22 @@ namespace BrgParticle.Runtime.Simulation
         public float SizeBySpeed;
         public float4 Custom1;
         public float4 Custom2;
+        public float SizeMax;
+        public float4 ColorMax;
+        public float AngleMax;
+        public float3 Rotation3DMax;
+        public float3 VelocityOrbital;
+        public float SpeedLimit;
+        public float LimitDrag;
+        public float FlipbookFrame;
+    }
+
+    internal struct EmitterCurveSample
+    {
+        public float RateOverTime;
+        public float StartSize;
+        public float StartSpeed;
+        public float StartLifetime;
     }
 
     // O(1) Vose Alias Table entry for uniform triangle-area Mesh surface sampling.
@@ -61,51 +77,79 @@ namespace BrgParticle.Runtime.Simulation
         public readonly ParticleEmitterSettings Settings;
         public readonly CurveSample[] Curves;
         public readonly ExtendedCurveSample[] ExtendedCurves;
+        public readonly float4[] StartColorTable;
+        public readonly EmitterCurveSample[] EmitterCurves;
         public readonly EmissionTriangle[] Surface;
         public readonly int CurveOffset;
         public readonly Matrix4x4 LocalTransform;
+        public readonly Matrix4x4 ShapeTransform;
         public readonly float MaxSize, MaxVelocity;
-        public readonly bool ConstantTrailWidth, ConstantTrailColor;
-        public readonly bool ConstantSize, ConstantColor, ConstantAngle;
-        public readonly bool Stationary, FixedWorldRibbon, StaticAppearance;
+        public readonly bool ConstantTrailWidth, ConstantTrailColor, HasTrailColorOverLifetime;
+        public readonly bool ConstantSize, ConstantColor, ConstantAngle, ConstantSpeed;
+        public readonly bool HasShapeTransform, Stationary, FixedWorldRibbon, StaticAppearance;
         public readonly float TrailWidthMultiplier;
         public readonly Color TrailColorMultiplier;
         public readonly float GeometryExtent;
         public readonly SimulationFlags StaticSimFlags;
+        public readonly uint StaticPackFlags;
         public readonly float4 ConstantColorValue;
         public readonly float ConstantSizeValue;
         public readonly float ConstantAngleValue;
+        public readonly float ConstantSpeedValue;
         public readonly bool HasExtendedCurves;
+        public bool HasStartColorTable => StartColorTable != null;
+        public bool HasEmitterCurves => EmitterCurves != null;
 
         public CompiledEmitter(ParticleEmitterSettings settings, CurveSample[] curves,
-            ExtendedCurveSample[] extendedCurves, EmissionTriangle[] surface, int offset)
+            ExtendedCurveSample[] extendedCurves, EmissionTriangle[] surface, int offset,
+            float4[] startColorTable = null, EmitterCurveSample[] emitterCurves = null)
         {
             Settings = settings;
             Curves = curves;
             ExtendedCurves = extendedCurves;
+            StartColorTable = startColorTable;
+            EmitterCurves = emitterCurves;
             HasExtendedCurves = extendedCurves != null;
             Surface = surface;
             CurveOffset = offset;
             LocalTransform = Matrix4x4.TRS(settings.Offset, Quaternion.Euler(settings.Rotation), Vector3.one);
+            var shapeBasis = settings.ShapeZForward ? Quaternion.Euler(90f, 0f, 0f) : Quaternion.identity;
+            var shapeScale = settings.ShapeScale == Vector3.zero ? Vector3.one : settings.ShapeScale;
+            ShapeTransform = Matrix4x4.TRS(settings.ShapeOffset, Quaternion.Euler(settings.ShapeRotation), shapeScale) *
+                Matrix4x4.Rotate(shapeBasis);
+            HasShapeTransform = settings.ShapeOffset != Vector3.zero || settings.ShapeRotation != Vector3.zero ||
+                settings.ShapeZForward || settings.ShapeScale != Vector3.one;
             GeometryExtent = settings.Geometry == ParticleGeometry.Mesh && settings.Mesh != null
                 ? settings.Mesh.bounds.extents.magnitude + settings.Mesh.bounds.center.magnitude
                 : settings.Stretch;
 
             float3 effectiveForce = (float3)settings.Force + (float3)Physics.gravity * settings.GravityModifier;
+            float3 effectiveForceMax = (float3)settings.Force + (float3)Physics.gravity * (settings.UseRandomGravityModifier ? settings.GravityModifierMax : settings.GravityModifier);
             Stationary = settings.Speed.x == 0 && settings.Speed.y == 0 && settings.Noise == 0 &&
-                math.all(effectiveForce == 0) && settings.Collision == ParticleCollision.Disabled &&
+                math.all(effectiveForce == 0) && math.all(effectiveForceMax == 0) && settings.Collision == ParticleCollision.Disabled &&
                 !settings.UseVelocityOverLifetimeModule && !settings.UseForceOverLifetime &&
-                !settings.UseInheritVelocity;
+                !settings.UseInheritVelocity && !settings.UseAngularVelocity &&
+                !settings.UseRandomRotationOverLifetime &&
+                !settings.Use3DRotationOverLifetime && !settings.UseRandom3DRotationOverLifetime;
 
-            ConstantSize = IsConstant(settings.SizeOverLifetime) && !settings.Use3DSizeOverLifetime && !settings.UseSizeBySpeed;
-            ConstantColor = IsConstant(settings.ColorOverLifetime) && !settings.UseColorBySpeed;
+            ConstantSize = IsConstant(settings.SizeOverLifetime) && !settings.Use3DSizeOverLifetime &&
+                !settings.UseSizeBySpeed && !settings.UseRandomSizeOverLifetime;
+            ConstantColor = IsConstant(settings.ColorOverLifetime) && !settings.UseColorBySpeed &&
+                !settings.UseRandomColorOverLifetime;
             ConstantAngle = IsConstant(settings.RotationOverLifetime) && !settings.Use3DRotationOverLifetime &&
-                            !(settings.UseAngularVelocity && curves[0].Angle != 0);
+                !settings.UseRandomRotationOverLifetime && !settings.UseRandom3DRotationOverLifetime &&
+                !(settings.UseAngularVelocity && curves[0].Angle != 0);
+            ConstantSpeed = IsConstant(settings.VelocityOverLifetime);
             ConstantColorValue = curves[0].Color;
             ConstantSizeValue = math.max(0f, curves[0].Size);
             ConstantAngleValue = curves[0].Angle;
+            ConstantSpeedValue = math.max(0f, curves[0].Speed);
             StaticAppearance = Stationary && ConstantSize && ConstantColor && ConstantAngle &&
+                               !settings.UseAngularVelocity && !settings.Use3DRotationOverLifetime &&
+                               !settings.UseRandomRotationOverLifetime && !settings.UseRandom3DRotationOverLifetime &&
                                settings.TilesX * settings.TilesY <= 1 &&
+                               !settings.FlipbookUseFrameCurve && !settings.FlipbookStaticRandomFrame &&
+                               !settings.FlipbookRandomRow && !settings.UseStartColorGradient &&
                                !settings.UseCustomData1 && !settings.UseCustomData2;
 
             SimulationFlags simFlags = SimulationFlags.None;
@@ -122,7 +166,55 @@ namespace BrgParticle.Runtime.Simulation
             if (settings.Use3DRotationOverLifetime) simFlags |= SimulationFlags.Rotation3D;
             if (settings.NoiseCurl) simFlags |= SimulationFlags.NoiseCurl;
             if (settings.KillOnCollide) simFlags |= SimulationFlags.KillOnCollide;
+            if (settings.DragMultiplyBySize) simFlags |= SimulationFlags.DragBySize;
+            if (settings.DragMultiplyByVelocity) simFlags |= SimulationFlags.DragByVelocity;
+            if (settings.UseRandomRotationOverLifetime) simFlags |= SimulationFlags.RandomRotation;
+            if (settings.UseRandom3DRotationOverLifetime) simFlags |= SimulationFlags.RandomRotation3D;
+            if (settings.UseVelocityOverLifetimeModule && settings.UseVelocityOrbitalCurves)
+                simFlags |= SimulationFlags.VelocityOrbitalCurves;
+            if (settings.UseLimitVelocity && settings.UseLimitVelocityCurve)
+                simFlags |= SimulationFlags.LimitVelocityCurve;
+            if (!ConstantSpeed || settings.UseAngularVelocity || settings.DragMultiplyBySize)
+                simFlags |= SimulationFlags.NeedsSimCurve;
+            if (ConstantSpeed && Math.Abs(ConstantSpeedValue - 1f) <= 1e-5f)
+                simFlags |= SimulationFlags.ConstantUnitSpeed;
             StaticSimFlags = simFlags;
+
+            // Precompute static PackFlags bitmask matching ParticleWorld.PackFlags (eliminates 22 branches/emitter/frame).
+            uint pf = 0u;
+            if (settings.UseAngularVelocity) pf |= 1u << 0;
+            if (settings.Geometry == ParticleGeometry.Mesh || settings.Use3DStartSize || settings.Use3DSizeOverLifetime) pf |= 1u << 1;
+            if (settings.UseColorBySpeed) pf |= 1u << 2;
+            if (settings.UseSizeBySpeed) pf |= 1u << 3;
+            if (settings.UseCustomData1) pf |= 1u << 4;
+            if (settings.UseCustomData2) pf |= 1u << 5;
+            if (settings.TilesX * settings.TilesY > 1) pf |= 1u << 6;
+            if (settings.FlipbookFps > 0) pf |= 1u << 7;
+            if (settings.FlipbookSingleRow) pf |= 1u << 8;
+            if (Math.Abs(settings.StretchLengthScale - 1f) > 1e-4f || (settings.Geometry == ParticleGeometry.VelocityBillboard && (settings.Use3DStartSize || settings.Use3DSizeOverLifetime)))
+                pf |= 1u << 9;
+            if (settings.Use3DSizeOverLifetime) pf |= 1u << 10;
+            if (settings.Space == ParticleSpace.World) pf |= 1u << 11;
+            if (ConstantColor && ConstantSize && ConstantAngle) pf |= 1u << 12;
+            if (settings.UseVelocityOverLifetimeModule || settings.Noise > 0f) pf |= 1u << 14;
+            if (settings.UseRandomSizeOverLifetime) pf |= 1u << 15;
+            if (settings.UseRandomColorOverLifetime) pf |= 1u << 16;
+            if (settings.UseRandomRotationOverLifetime) pf |= 1u << 17;
+            if (settings.FlipRotation > 0f || settings.FlipAxes != Vector3.zero) pf |= 1u << 18;
+            if (settings.FlipbookRandomRow) pf |= 1u << 19;
+            if (settings.FlipbookUseFrameCurve) pf |= 1u << 20;
+            if (settings.FlipbookStaticRandomFrame) pf |= 1u << 21;
+            const uint complexBillboardMask = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) |
+                (1u << 1) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21);
+            if (settings.Geometry == ParticleGeometry.Billboard &&
+                (settings.RenderAlignment == ParticleRenderAlignment.Auto || settings.RenderAlignment == ParticleRenderAlignment.View) &&
+                (pf & complexBillboardMask) == 0u)
+                pf |= 1u << 13; // SimpleBillboard
+            if (settings.Use3DSizeOverLifetime || settings.UseColorBySpeed || settings.UseSizeBySpeed ||
+                settings.UseCustomData1 || settings.UseCustomData2 || settings.UseRandomSizeOverLifetime ||
+                settings.UseRandomColorOverLifetime || settings.UseRandomRotationOverLifetime || settings.FlipbookUseFrameCurve)
+                pf |= 1u << 23; // NeedsPackExtended
+            StaticPackFlags = pf;
 
             foreach (var sample in curves)
             {
@@ -138,6 +230,7 @@ namespace BrgParticle.Runtime.Simulation
             {
                 ConstantTrailWidth = IsConstant(settings.Trail.WidthOverLength);
                 ConstantTrailColor = IsConstant(settings.Trail.ColorOverLength);
+                HasTrailColorOverLifetime = HasNonWhiteGradient(settings.Trail.ColorOverLifetime);
                 if (ConstantTrailWidth)
                     TrailWidthMultiplier = settings.Trail.WidthOverLength?.Evaluate(1) ?? 1;
                 if (ConstantTrailColor)
@@ -151,6 +244,21 @@ namespace BrgParticle.Runtime.Simulation
                         FixedWorldRibbon &= math.all(sample.Color == birthColor);
                 }
             }
+        }
+
+        private static bool HasNonWhiteGradient(Gradient g)
+        {
+            if (g == null)
+                return false;
+            var ck = g.colorKeys;
+            for (int i = 0; i < ck.Length; i++)
+                if (ck[i].color != Color.white)
+                    return true;
+            var ak = g.alphaKeys;
+            for (int i = 0; i < ak.Length; i++)
+                if (!Mathf.Approximately(ak[i].alpha, 1f))
+                    return true;
+            return false;
         }
 
         private static bool IsConstant(AnimationCurve curve)
@@ -190,6 +298,7 @@ namespace BrgParticle.Runtime.Simulation
     public static class EffectCompiler
     {
         internal const int Samples = 64;
+        internal const int StartColorSamples = 32;
 
         public static bool TryCompile(ParticleEffectAsset source, out CompiledEffect effect, out EffectValidationReport report)
         {
@@ -227,10 +336,27 @@ namespace BrgParticle.Runtime.Simulation
                 bool needsExtended = emitter.UseVelocityOverLifetimeModule || emitter.UseForceOverLifetime ||
                     emitter.Use3DSizeOverLifetime || emitter.Use3DRotationOverLifetime ||
                     emitter.UseColorBySpeed || emitter.UseSizeBySpeed ||
-                    emitter.UseCustomData1 || emitter.UseCustomData2;
+                    emitter.UseCustomData1 || emitter.UseCustomData2 ||
+                    emitter.UseRandomSizeOverLifetime || emitter.UseRandomColorOverLifetime ||
+                    emitter.UseRandomRotationOverLifetime || emitter.UseRandom3DRotationOverLifetime ||
+                    emitter.UseVelocityOrbitalCurves || emitter.UseLimitVelocityCurve || emitter.FlipbookUseFrameCurve;
+                bool needsEmitterCurves = emitter.UseRateOverTimeCurve || emitter.UseStartSizeCurve ||
+                    emitter.UseStartSpeedCurve || emitter.UseStartLifetimeCurve;
 
                 var samples = new CurveSample[Samples];
                 var extended = needsExtended ? new ExtendedCurveSample[Samples] : null;
+                var emitterCurves = needsEmitterCurves ? new EmitterCurveSample[Samples] : null;
+                float4[] startColorTable = null;
+                if (emitter.UseStartColorGradient)
+                {
+                    startColorTable = new float4[StartColorSamples];
+                    for (int i = 0; i < StartColorSamples; i++)
+                    {
+                        float gt = i / (float)(StartColorSamples - 1);
+                        var gc = emitter.StartColorGradient?.Evaluate(gt) ?? Color.white;
+                        startColorTable[i] = new float4(gc.r, gc.g, gc.b, gc.a);
+                    }
+                }
                 for (int i = 0; i < samples.Length; i++)
                 {
                     float time = i / (float)(samples.Length - 1);
@@ -251,9 +377,20 @@ namespace BrgParticle.Runtime.Simulation
                         report.Add($"Emitters[{index}] has a non-finite lifetime curve.");
                         break;
                     }
+                    if (needsEmitterCurves)
+                    {
+                        emitterCurves[i] = new EmitterCurveSample
+                        {
+                            RateOverTime = emitter.RateOverTimeCurve?.Evaluate(time) ?? 1f,
+                            StartSize = emitter.StartSizeCurve?.Evaluate(time) ?? 1f,
+                            StartSpeed = emitter.StartSpeedCurve?.Evaluate(time) ?? 1f,
+                            StartLifetime = emitter.StartLifetimeCurve?.Evaluate(time) ?? 1f
+                        };
+                    }
                     if (needsExtended)
                     {
                         var speedColor = emitter.ColorBySpeed?.Evaluate(time) ?? Color.white;
+                        var colorMax = emitter.ColorOverLifetimeMax?.Evaluate(time) ?? color;
                         extended[i] = new ExtendedCurveSample
                         {
                             VelocityLinear = new float3(
@@ -283,13 +420,27 @@ namespace BrgParticle.Runtime.Simulation
                                 emitter.Custom2X?.Evaluate(time) ?? 0,
                                 emitter.Custom2Y?.Evaluate(time) ?? 0,
                                 emitter.Custom2Z?.Evaluate(time) ?? 0,
-                                emitter.Custom2W?.Evaluate(time) ?? 0)
+                                emitter.Custom2W?.Evaluate(time) ?? 0),
+                            SizeMax = emitter.SizeOverLifetimeMax?.Evaluate(time) ?? samples[i].Size,
+                            ColorMax = new float4(colorMax.r, colorMax.g, colorMax.b, colorMax.a),
+                            AngleMax = math.radians(emitter.RotationOverLifetimeMax?.Evaluate(time) ?? 0),
+                            Rotation3DMax = new float3(
+                                math.radians(emitter.RotationOverLifetimeXMax?.Evaluate(time) ?? 0),
+                                math.radians(emitter.RotationOverLifetimeYMax?.Evaluate(time) ?? 0),
+                                math.radians(emitter.RotationOverLifetimeZMax?.Evaluate(time) ?? 0)),
+                            VelocityOrbital = new float3(
+                                emitter.VelocityOrbitalX?.Evaluate(time) ?? 0,
+                                emitter.VelocityOrbitalY?.Evaluate(time) ?? 0,
+                                emitter.VelocityOrbitalZ?.Evaluate(time) ?? 0),
+                            SpeedLimit = emitter.SpeedLimitCurve?.Evaluate(time) ?? emitter.SpeedLimit,
+                            LimitDrag = emitter.LimitDragCurve?.Evaluate(time) ?? emitter.Drag,
+                            FlipbookFrame = emitter.FlipbookFrameOverTime?.Evaluate(time) ?? time
                         };
                     }
                 }
                 if (report.Errors.Count == previousErrors)
                 {
-                    emitters[index] = new CompiledEmitter(emitter.Snapshot(), samples, extended, triangles, offset);
+                    emitters[index] = new CompiledEmitter(emitter.Snapshot(), samples, extended, triangles, offset, startColorTable, emitterCurves);
                     offset += Samples;
                 }
             }
@@ -316,11 +467,16 @@ namespace BrgParticle.Runtime.Simulation
         {
             string name = $"Emitters[{index}]";
             if (!Finite(e.Duration) || e.Duration <= 0 || !Finite(e.StartDelay) || e.StartDelay < 0 ||
+                !Finite(e.SimulationSpeed) || e.SimulationSpeed < 0 ||
                 !Finite(e.Rate) || e.Rate < 0 || !Finite(e.RateOverDistance) || e.RateOverDistance < 0 ||
                 e.MaxParticles < 1 || !PositiveRange(e.Lifetime) || !PositiveRange(e.Size) ||
                 !Finite(e.Speed) || e.Speed.x > e.Speed.y || !Finite(e.Angle) || e.Angle.x > e.Angle.y ||
-                !Finite(e.Offset) || !Finite(e.Rotation) || !Finite(e.Force) || !Finite(e.GravityModifier) ||
+                !Finite(e.Offset) || !Finite(e.Rotation) || !Finite(e.ShapeOffset) || !Finite(e.ShapeRotation) || !Finite(e.ShapeScale) ||
+                !Finite(e.Force) || !Finite(e.GravityModifier) || !Finite(e.GravityModifierMax) ||
+                !Finite(e.ShapeSphericalDirection) || !Finite(e.ShapeRandomPosition) || !Finite(e.ShapeRadiusThickness) || !Finite(e.ShapeArcSpread) ||
+                !Finite(e.FlipRotation) || !Finite(e.FlipAxes) || !Finite(e.VelocityOrbitalOffset) ||
                 !Finite(e.ShapeSize) || !Finite(e.Axis) || !Finite(e.Drag) || e.Drag < 0 ||
+                !Finite(e.SpeedLimit) || e.SpeedLimit < 0 || !Finite(e.SpeedLimit3D) ||
                 !Finite(e.Noise) || e.Noise < 0 || !Finite(e.ConeAngle) ||
                 !Finite(e.CollisionCenter) || !Finite(e.CollisionSize) || !Finite(e.Bounce) ||
                 !Finite(e.Stretch) || !Finite(e.SoftDistance) || !Finite(e.PivotOffset) ||
@@ -335,7 +491,8 @@ namespace BrgParticle.Runtime.Simulation
                 if (!Finite(burst.Time) || burst.Time < 0 || burst.Time >= e.Duration || burst.Count < 1)
                     report.Add($"{name}.Bursts must fall within the duration and have positive counts.");
             foreach (var child in e.SubEmitters ?? Array.Empty<SubEmitter>())
-                if ((uint)child.EmitterIndex >= count || child.Count < 1)
+                if ((uint)child.EmitterIndex >= count || child.Count < 0 ||
+                    (child.Count == 0 && child.Event != ParticleEventType.Birth))
                     report.Add($"{name}.SubEmitters contains an invalid target or count.");
             var trail = e.Trail;
             if (trail != null && trail.Mode != ParticleTrailMode.Off &&

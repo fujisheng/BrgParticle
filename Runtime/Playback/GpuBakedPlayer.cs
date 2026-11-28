@@ -258,7 +258,11 @@ namespace BrgParticle.Runtime.Playback
             {
                 string tex = profile.Material.HasProperty("_BaseMap") ? "_BaseMap" : "_MainTex";
                 if (profile.Material.HasProperty(tex))
+                {
                     mat.SetTexture("_BaseMap", profile.Material.GetTexture(tex));
+                    mat.SetTextureScale("_BaseMap", profile.Material.GetTextureScale(tex));
+                    mat.SetTextureOffset("_BaseMap", profile.Material.GetTextureOffset(tex));
+                }
                 if (profile.Material.HasProperty("_BaseColor"))
                     mat.SetColor("_BaseColor", profile.Material.GetColor("_BaseColor"));
                 else if (profile.Material.HasProperty("_Color"))
@@ -304,6 +308,10 @@ namespace BrgParticle.Runtime.Playback
             float scale = ParticleWorld.MaxAxisScale(matrix);
             var cb = clip.ClipBounds;
 
+            bool applyLinear = QualitySettings.activeColorSpace == ColorSpace.Linear &&
+                (clip.Profiles == null || clip.Profiles.Length == 0 || clip.Profiles[0].ApplyActiveColorSpace);
+            uint packedGroup = (uint)reg.GroupIndex | (applyLinear ? 0x10000u : 0u);
+
             frameInstances.Add(new GpuBakedInstance
             {
                 MatRow0 = matrix.GetRow(0),
@@ -315,7 +323,7 @@ namespace BrgParticle.Runtime.Playback
                 FrameStart = (uint)(reg.BaseSampleOffset + desc.FirstSample),
                 SampleCount = (uint)canEmit,
                 OutOffset = (uint)totalParticles,
-                GroupIndex = (uint)reg.GroupIndex
+                GroupIndex = packedGroup
             });
 
             var center = matrix.MultiplyPoint3x4(cb.center);
@@ -424,6 +432,46 @@ namespace BrgParticle.Runtime.Playback
             {
                 pass.Player.RecordCommands(ctx.cmd, pass.View, pass.Stereo);
             });
+        }
+
+        public void ExecuteComputePass(CommandBuffer cmd, Camera camera)
+        {
+            if (totalParticles <= 0 || !views.TryGetValue(camera.GetInstanceID(), out var view) || !view.PendingCull)
+                return;
+            RecordCommands(cmd, view, camera.stereoEnabled);
+        }
+
+        private void RecordCommands(CommandBuffer cmd, ViewBuffers view, bool stereo)
+        {
+            view.PendingCull = false;
+            if (needsExpand && totalParticles > 0)
+            {
+                needsExpand = false;
+                cmd.SetComputeIntParam(shader, IdInstanceCount, frameInstances.Count);
+                cmd.SetComputeIntParam(shader, IdTotalParticles, totalParticles);
+                cmd.SetComputeIntParam(shader, IdCapacity, capacity);
+                cmd.SetComputeBufferParam(shader, expandKernel, IdClipSamples, clipSamplesBuffer);
+                cmd.SetComputeBufferParam(shader, expandKernel, IdInstances, instancesBuffer);
+                cmd.SetComputeBufferParam(shader, expandKernel, IdRenderData, renderData);
+                cmd.SetComputeBufferParam(shader, expandKernel, IdGroupIds, groupIds);
+                cmd.DispatchCompute(shader, expandKernel, (totalParticles + Threads - 1) / Threads, 1, 1);
+            }
+
+            cmd.SetComputeIntParam(shader, IdGroupCount, clipList.Count);
+            cmd.SetComputeIntParam(shader, IdArgsStride, argsWords * 4);
+            cmd.SetComputeIntParam(shader, IdVisibleStride, capacity);
+            cmd.SetComputeIntParam(shader, IdTotalParticles, totalParticles);
+            cmd.SetComputeIntParam(shader, IdDisableFrustumRejection, stereo ? 1 : 0);
+            cmd.SetComputeVectorArrayParam(shader, IdPlanes, view.PlaneVectors);
+
+            cmd.SetComputeBufferParam(shader, resetKernel, IdArgs, view.CurrentArgs);
+            cmd.DispatchCompute(shader, resetKernel, (clipList.Count + Threads - 1) / Threads, 1, 1);
+
+            cmd.SetComputeBufferParam(shader, cullKernel, IdRenderData, renderData);
+            cmd.SetComputeBufferParam(shader, cullKernel, IdGroupIds, groupIds);
+            cmd.SetComputeBufferParam(shader, cullKernel, IdArgs, view.CurrentArgs);
+            cmd.SetComputeBufferParam(shader, cullKernel, IdVisible, view.CurrentVisible);
+            cmd.DispatchCompute(shader, cullKernel, (totalParticles + Threads - 1) / Threads, 1, 1);
         }
 
         private void RecordCommands(ComputeCommandBuffer cmd, ViewBuffers view, bool stereo)

@@ -399,6 +399,22 @@ namespace BrgParticle.Runtime.Compute
             Trails?.RecordPack(cmd, state, emitters, curves);
         }
 
+        public void RecordPack(CommandBuffer cmd)
+        {
+            if (!needsPack || curves == null)
+                return;
+            needsPack = false;
+            cmd.SetComputeIntParam(shader, IdCapacity, Capacity);
+            cmd.SetComputeBufferParam(shader, finish, IdState, state);
+            cmd.SetComputeBufferParam(shader, finish, IdEmitters, emitters);
+            cmd.SetComputeBufferParam(shader, finish, IdCurves, curves);
+            cmd.SetComputeBufferParam(shader, finish, IdAliveIn, aliveLists[aliveRead]);
+            cmd.SetComputeBufferParam(shader, finish, IdCounters, counters);
+            cmd.SetComputeBufferParam(shader, finish, IdRenderData, RenderData);
+            cmd.DispatchCompute(shader, finish, dispatchArgs, ActiveArgsByteOffset);
+            Trails?.RecordPack(cmd, state, emitters, curves);
+        }
+
         public void ExecutePackImmediate()
         {
             if (!needsPack || curves == null)
@@ -547,6 +563,37 @@ namespace BrgParticle.Runtime.Compute
         }
 
         public void RecordViewCull(ComputeCommandBuffer cmd, View view, int groupCount, uint trailGroupMask, bool stereo)
+        {
+            if (view == null || !view.PendingCull)
+                return;
+            view.PendingCull = false;
+            RecordPack(cmd);
+
+            var args = view.CurrentArgs;
+            var visible = view.CurrentVisible;
+            cmd.SetComputeIntParam(shader, IdCapacity, Capacity);
+            cmd.SetComputeIntParam(shader, IdGroupCount, groupCount);
+            cmd.SetComputeIntParam(shader, IdArgsStride, ArgsWords * 4);
+            cmd.SetComputeIntParam(shader, IdVisibleStride, VisibleStride);
+            cmd.SetComputeIntParam(shader, IdTrailGroupMask, unchecked((int)trailGroupMask));
+            cmd.SetComputeBufferParam(shader, resetView, IdArgs, args);
+            cmd.DispatchCompute(shader, resetView, (groupCount + GroupSize - 1) / GroupSize, 1, 1);
+
+            cmd.SetComputeVectorArrayParam(shader, IdPlanes, view.PlaneVectors);
+            cmd.SetComputeIntParam(shader, IdDisableFrustumRejection, stereo ? 1 : 0);
+            cmd.SetComputeBufferParam(shader, cull, IdState, state);
+            cmd.SetComputeBufferParam(shader, cull, IdEmitters, emitters);
+            cmd.SetComputeBufferParam(shader, cull, IdAliveIn, aliveLists[aliveRead]);
+            cmd.SetComputeBufferParam(shader, cull, IdCounters, counters);
+            cmd.SetComputeBufferParam(shader, cull, IdRenderData, RenderData);
+            cmd.SetComputeBufferParam(shader, cull, IdArgs, args);
+            cmd.SetComputeBufferParam(shader, cull, IdVisible, visible);
+            cmd.DispatchCompute(shader, cull, dispatchArgs, ActiveArgsByteOffset);
+
+            Trails?.RecordCull(cmd, view, emitters, VisibleStride, ArgsWords * 4, groupCount, stereo);
+        }
+
+        public void RecordViewCull(CommandBuffer cmd, View view, int groupCount, uint trailGroupMask, bool stereo)
         {
             if (view == null || !view.PendingCull)
                 return;

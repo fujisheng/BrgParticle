@@ -536,8 +536,11 @@ void Pack(uint3 tid : SV_DispatchThreadID)
         ? frac(lerp(e.flipbookParams.z, e.flipbookParams.w, p.appearance.z) + time * e.flipbookParams.y) * (totalTiles - 1.0)
         : 0.0;
 
+    float4 packedColor = c.color * e.tint;
+    if ((e.flags & 16u) != 0u)
+        packedColor = SrgbToLinearPreserveHdrGpu(packedColor);
     WriteColumnF4(id, 0, float4(ParticleToWorld(e, p.positionAge.xyz), size));
-    WriteColumnU4(id, 1, PackCompactParticleGpu(c.color * e.tint, angle, time, frame, p.appearance.z));
+    WriteColumnU4(id, 1, PackCompactParticleGpu(packedColor, angle, time, frame, p.appearance.z));
 
     if (e.geometry == 2u) // VelocityBillboard
         WriteColumnF4(id, 2, float4(ParticleToWorldVector(e, p.velocityLife.xyz), e.appearance.x));

@@ -72,6 +72,23 @@ uint PackH2(float a, float b)
     return (f32tof16(a) & 0xFFFFu) | (f32tof16(b) << 16);
 }
 
+float BakedSrgbChannelToLinearPreserveHdr(float x)
+{
+    if (x <= 0.0) return 0.0;
+    if (x <= 0.04045) return x * (1.0 / 12.92);
+    if (x <= 1.0) return pow((x + 0.055) * (1.0 / 1.055), 2.4);
+    return x;
+}
+
+float4 BakedSrgbToLinearPreserveHdr(float4 c)
+{
+    return float4(
+        BakedSrgbChannelToLinearPreserveHdr(c.r),
+        BakedSrgbChannelToLinearPreserveHdr(c.g),
+        BakedSrgbChannelToLinearPreserveHdr(c.b),
+        c.a);
+}
+
 [numthreads(64, 1, 1)]
 void ExpandBaked(uint3 tid : SV_DispatchThreadID)
 {
@@ -115,6 +132,8 @@ void ExpandBaked(uint3 tid : SV_DispatchThreadID)
     float3 worldPos = float3(dot(inst.matRow0, lp4), dot(inst.matRow1, lp4), dot(inst.matRow2, lp4));
     float  worldSize = size * inst.boundsMinScale.w;
     float4 finalColor = color * inst.tint;
+    if ((inst.groupIndex >> 16) != 0u)
+        finalColor = BakedSrgbToLinearPreserveHdr(finalColor);
 
     _RenderData.Store4(64u + id * 16u, asuint(float4(worldPos, worldSize)));
     uint4 packed = uint4(
@@ -123,7 +142,7 @@ void ExpandBaked(uint3 tid : SV_DispatchThreadID)
         PackH2(rotAge.x, rotAge.y),
         0u);
     _RenderData.Store4(64u + (_Capacity + id) * 16u, packed);
-    _GroupIds[id] = inst.groupIndex;
+    _GroupIds[id] = inst.groupIndex & 0xFFFFu;
 }
 
 [numthreads(64, 1, 1)]

@@ -13,9 +13,11 @@ float4 _Tiles;
 float4 _PivotOffset;
 half   _SoftDistance;
 float  _ParticleKind;
+float  _RenderAlignment;
+float  _MeshFlipIsUv;
 half   _ParticleLit;
 half   _Cutoff;
-float  _Src, _Dst, _ZWrite;
+float  _Src, _Dst, _ZWrite, _Cull;
 CBUFFER_END
 TEXTURE2D(_BaseMap);
 SAMPLER(sampler_BaseMap);
@@ -56,6 +58,8 @@ BillboardVaryings ParticleVert(ParticleAttributes input)
     float3 right = float3(UNITY_MATRIX_I_V._m00, UNITY_MATRIX_I_V._m10, UNITY_MATRIX_I_V._m20);
     float3 up    = float3(UNITY_MATRIX_I_V._m01, UNITY_MATRIX_I_V._m11, UNITY_MATRIX_I_V._m21);
     float3 position = inst.position + right * local.x + up * local.y;
+    if (_PivotOffset.z != 0.0)
+        position += GetWorldSpaceNormalizeViewDir(inst.position) * (_PivotOffset.z * inst.size);
 #if defined(BRGPARTICLE_SHADOW_CASTER)
     float3 shadowNormal = GetWorldSpaceNormalizeViewDir(inst.position);
     output.positionCS = TransformWorldToHClip(ApplyShadowBias(position, shadowNormal, _LightDirection));
@@ -67,7 +71,7 @@ BillboardVaryings ParticleVert(ParticleAttributes input)
 #else
     output.positionCS = TransformWorldToHClip(position);
 #endif
-    output.uv = input.uv * _BaseMap_ST.xy + _BaseMap_ST.zw;
+    output.uv = ((input.uv - 0.5) * inst.flipUV + 0.5) * _BaseMap_ST.xy + _BaseMap_ST.zw;
     output.color = inst.color * _BaseColor;
     return output;
 }
@@ -139,7 +143,7 @@ ParticleVaryings ParticleVert(ParticleAttributes input)
             : BrgJointSide(tanA.xyz, direction, facing, right, extra.w);
         position = endpoint + side * miter * (finish ? end.w : start.w);
         uv.x = finish ? tanB.w : tanA.w;
-        color = finish ? BrgUnpackHalf4(cols.zw) : BrgUnpackHalf4(cols.xy);
+        color = BrgGammaToLinearColor(finish ? BrgUnpackHalf4(cols.zw) : BrgUnpackHalf4(cols.xy));
     }
     else
     {
@@ -154,50 +158,91 @@ ParticleVaryings ParticleVert(ParticleAttributes input)
             float4 rotation = BRG_PARTICLE_PROP_F4(_ParticleExtra0);
             float4 scale3 = BRG_PARTICLE_PROP_F4(_ParticleExtra1);
             float3 s = scale3.w > 0.5 ? scale3.xyz : inst.size.xxx;
-            position = inst.position + BrgRotateQuaternion(localPos * s, rotation);
-            normal = BrgRotateQuaternion(input.normalOS, rotation);
+            if (_MeshFlipIsUv > 0.5)
+            {
+                uv = (uv - 0.5) * inst.flipUV + 0.5;
+            }
+            else
+            {
+                localPos.xy *= inst.flipUV;
+            }
+            float3 rp = BrgRotateQuaternion(localPos * s, rotation);
+            float3 rn = BrgRotateQuaternion(input.normalOS, rotation);
+            int alignMode = (int)_RenderAlignment;
+            if (alignMode == 1) // View
+            {
+                float3 camFwd = cross(right, up);
+                position = inst.position + right * rp.x + up * rp.y + camFwd * rp.z;
+                normal = right * rn.x + up * rn.y + camFwd * rn.z;
+            }
+            else if (alignMode == 4) // Facing
+            {
+                float3 fFwd = -normal;
+                float3 fRight = BrgSafeNormalize(cross(up, fFwd), right);
+                float3 fUp = cross(fFwd, fRight);
+                position = inst.position + fRight * rp.x + fUp * rp.y + fFwd * rp.z;
+                normal = fRight * rn.x + fUp * rn.y + fFwd * rn.z;
+            }
+            else
+            {
+                position = inst.position + rp;
+                normal = rn;
+            }
+        }
+        else if (shape == BRG_GEOM_VELOCITY_BILLBOARD)
+        {
+            uv = (uv - 0.5) * inst.flipUV + 0.5;
+            float4 velStretch = BRG_PARTICLE_PROP_F4(_ParticleExtra0);
+            float4 stretchParams = BRG_PARTICLE_PROP_F4(_ParticleExtra1);
+            position = BrgTransformVelocityBillboard(
+                input.positionOS, inst.position, normal, right, up, inst.size, velStretch, stretchParams, _PivotOffset.xyz);
         }
         else
         {
+            uv = (uv - 0.5) * inst.flipUV + 0.5;
+            bool applyDiagScale = false;
             if (shape == BRG_GEOM_AXIAL_BILLBOARD)
             {
                 up = BrgSafeNormalize(BRG_PARTICLE_PROP_F4(_ParticleExtra0).xyz, up);
-                right = BrgSafeNormalize(cross(up, normal), right);
+                right = BrgSafeNormalize(cross(normal, up), right);
             }
             else if (shape == BRG_GEOM_HORIZONTAL_BILLBOARD)
             {
                 right = float3(1.0, 0.0, 0.0);
                 up    = float3(0.0, 0.0, 1.0);
                 normal = float3(0.0, 1.0, 0.0);
+                applyDiagScale = true;
             }
             else if (shape == BRG_GEOM_VERTICAL_BILLBOARD)
             {
                 up = float3(0.0, 1.0, 0.0);
-                right = BrgSafeNormalize(cross(up, normal), right);
+                right = BrgSafeNormalize(cross(normal, up), right);
+                applyDiagScale = true;
             }
-            else if (shape == BRG_GEOM_VELOCITY_BILLBOARD)
+            else if ((int)_RenderAlignment == 4) // Billboard Facing
             {
-                float4 velStretch = BRG_PARTICLE_PROP_F4(_ParticleExtra0);
-                float3 projected = velStretch.xyz - normal * dot(velStretch.xyz, normal);
-                up = BrgSafeNormalize(projected, up);
-                right = BrgSafeNormalize(cross(up, normal), right);
+                float3 fFwd = -normal;
+                right = BrgSafeNormalize(cross(up, fFwd), right);
+                up = cross(fFwd, right);
             }
-            float2 local = localPos.xy * inst.size;
-            if (shape == BRG_GEOM_VELOCITY_BILLBOARD)
+            else if ((int)_RenderAlignment == 2) // Billboard World
             {
-                float4 velStretch = BRG_PARTICLE_PROP_F4(_ParticleExtra0);
-                float4 stretchParams = BRG_PARTICLE_PROP_F4(_ParticleExtra1);
-                float speedLen = length(velStretch.xyz);
-                float lengthMul = stretchParams.w > 0.5 ? stretchParams.z : 1.0;
-                local.y = local.y * lengthMul + localPos.y * speedLen * velStretch.w;
+                right = float3(1.0, 0.0, 0.0);
+                up    = float3(0.0, 1.0, 0.0);
+                normal = float3(0.0, 0.0, -1.0);
             }
+            float4 scale3 = BRG_PARTICLE_PROP_F4(_ParticleExtra1);
+            float2 sz = scale3.w > 0.5 ? scale3.xy : inst.size.xx;
+            float2 local = localPos.xy * sz;
+            if (applyDiagScale)
+                local *= 0.70710678;
             if (inst.rotZ != 0.0)
             {
                 float sine, cosine;
                 sincos(inst.rotZ, sine, cosine);
                 local = float2(cosine * local.x - sine * local.y, sine * local.x + cosine * local.y);
             }
-            position = inst.position + right * local.x + up * local.y;
+            position = inst.position + right * local.x + up * local.y + normal * (_PivotOffset.z * sz.x);
         }
     }
 
@@ -278,7 +323,7 @@ ParticleVaryings TrailStripVert(TrailStripAttributes input)
     output.positionCS = TransformWorldToHClip(output.world);
     float2 uv = float2(asfloat(packedTail.z), (float)(input.vertex & 1u));
     output.uv = uv * _BaseMap_ST.xy + _BaseMap_ST.zw;
-    output.color = BrgUnpackHalf4(packedTail.xy) * _BaseColor;
+    output.color = BrgGammaToLinearColor(BrgUnpackHalf4(packedTail.xy)) * _BaseColor;
 #endif
     return output;
 }

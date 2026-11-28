@@ -69,10 +69,14 @@ namespace BrgParticle.Runtime.Rendering
         private static readonly int IdDst = Shader.PropertyToID("_Dst");
         private static readonly int IdZWrite = Shader.PropertyToID("_ZWrite");
         private static readonly int IdParticleKind = Shader.PropertyToID("_ParticleKind");
+        private static readonly int IdRenderAlignment = Shader.PropertyToID("_RenderAlignment");
+        private static readonly int IdMeshFlipIsUv = Shader.PropertyToID("_MeshFlipIsUv");
         private static readonly int IdParticleLit = Shader.PropertyToID("_ParticleLit");
         private static readonly int IdSoftDistance = Shader.PropertyToID("_SoftDistance");
         private static readonly int IdTiles = Shader.PropertyToID("_Tiles");
         private static readonly int IdPivotOffset = Shader.PropertyToID("_PivotOffset");
+        private static readonly int IdCull = Shader.PropertyToID("_Cull");
+        private static readonly int IdCullMode = Shader.PropertyToID("_CullMode");
 
         private static readonly int[] CompactBillboardColumns = { 0, 1 };
         private static readonly int[] ExtendedColumns = { 0, 1, 2 };
@@ -85,10 +89,11 @@ namespace BrgParticle.Runtime.Rendering
             public readonly Material Source;
             public readonly ParticleGeometry Shape;
             public readonly ParticleBlend Blend;
+            public readonly ParticleRenderAlignment RenderAlignment;
             public readonly int SubMesh, Layer, Priority, TilesX, TilesY;
             public readonly float Soft;
             public readonly Vector3 Pivot;
-            public readonly bool Lit, CastShadows, BeforeOit, FlipbookBlend, Needs3D, Custom1, Custom2, TightQuad;
+            public readonly bool Lit, CastShadows, BeforeOit, FlipbookBlend, Needs3D, Custom1, Custom2, TightQuad, MeshFlipIsUv, Hidden;
 
             public DrawKey(ParticleEmitterSettings profile, ParticleGeometry? shapeOverride = null)
             {
@@ -98,6 +103,8 @@ namespace BrgParticle.Runtime.Rendering
                     Blend = ParticleBlend.DepthBuckets;
                 if (Blend == ParticleBlend.Distortion && (!ParticleRendererFeature.HasFeature || !ParticleRendererFeature.DistortionSupported))
                     Blend = ParticleBlend.Alpha;
+                RenderAlignment = Shape == ParticleGeometry.Trail ? ParticleRenderAlignment.Auto : profile.RenderAlignment;
+                MeshFlipIsUv = Shape == ParticleGeometry.Mesh && profile.MeshFlipIsUv;
                 Mesh = Shape == ParticleGeometry.Mesh ? profile.Mesh : null;
                 SubMesh = Shape == ParticleGeometry.Mesh ? profile.SubMesh : 0;
                 Source = Shape == ParticleGeometry.Trail && profile.Trail?.Material != null ? profile.Trail.Material : profile.Material;
@@ -111,27 +118,32 @@ namespace BrgParticle.Runtime.Rendering
                 Lit = Shape == ParticleGeometry.Mesh && profile.Lit;
                 CastShadows = Shape == ParticleGeometry.Mesh && profile.CastShadows;
                 BeforeOit = profile.AdditiveBeforeOit && ParticleRendererFeature.HasFeature;
-                Needs3D = Shape == ParticleGeometry.Mesh && (profile.Use3DStartSize || profile.Use3DSizeOverLifetime) ||
+                Needs3D = Shape == ParticleGeometry.Mesh ||
+                          (Shape != ParticleGeometry.Trail && (profile.Use3DStartSize || profile.Use3DSizeOverLifetime)) ||
                           (Shape == ParticleGeometry.VelocityBillboard && Math.Abs(profile.StretchLengthScale - 1f) > 1e-4f);
                 Custom1 = Shape != ParticleGeometry.Trail && profile.UseCustomData1;
                 Custom2 = Shape != ParticleGeometry.Trail && profile.UseCustomData2;
                 TightQuad = Shape != ParticleGeometry.Mesh && Shape != ParticleGeometry.Trail && profile.UseTightQuad;
+                Hidden = Shape != ParticleGeometry.Trail && !profile.RenderParticles;
             }
 
             public bool Equals(DrawKey other) => Mesh == other.Mesh && Source == other.Source && Shape == other.Shape &&
-                Blend == other.Blend && SubMesh == other.SubMesh && Layer == other.Layer && Priority == other.Priority &&
+                Blend == other.Blend && RenderAlignment == other.RenderAlignment && MeshFlipIsUv == other.MeshFlipIsUv &&
+                SubMesh == other.SubMesh && Layer == other.Layer && Priority == other.Priority &&
                 TilesX == other.TilesX && TilesY == other.TilesY && FlipbookBlend == other.FlipbookBlend &&
                 Soft.Equals(other.Soft) && Pivot.Equals(other.Pivot) && Lit == other.Lit &&
                 CastShadows == other.CastShadows && BeforeOit == other.BeforeOit &&
-                Needs3D == other.Needs3D && Custom1 == other.Custom1 && Custom2 == other.Custom2 && TightQuad == other.TightQuad;
+                Needs3D == other.Needs3D && Custom1 == other.Custom1 && Custom2 == other.Custom2 && TightQuad == other.TightQuad &&
+                Hidden == other.Hidden;
             public override bool Equals(object obj) => obj is DrawKey other && Equals(other);
             public override int GetHashCode()
             {
                 var hash = new HashCode();
                 hash.Add(Mesh); hash.Add(Source); hash.Add(Shape); hash.Add(Blend);
+                hash.Add(RenderAlignment); hash.Add(MeshFlipIsUv);
                 hash.Add(SubMesh); hash.Add(Layer); hash.Add(Priority); hash.Add(TilesX); hash.Add(TilesY);
                 hash.Add(FlipbookBlend); hash.Add(Soft); hash.Add(Pivot); hash.Add(Lit); hash.Add(CastShadows);
-                hash.Add(BeforeOit); hash.Add(Needs3D); hash.Add(Custom1); hash.Add(Custom2); hash.Add(TightQuad);
+                hash.Add(BeforeOit); hash.Add(Needs3D); hash.Add(Custom1); hash.Add(Custom2); hash.Add(TightQuad); hash.Add(Hidden);
                 return hash.ToHashCode();
             }
         }
@@ -171,12 +183,13 @@ namespace BrgParticle.Runtime.Rendering
                 if (key.Shape == ParticleGeometry.Trail)
                     return TrailQuadColumns;
 
-                int[] baseCols = key.Shape switch
-                {
-                    ParticleGeometry.Billboard or ParticleGeometry.HorizontalBillboard or ParticleGeometry.VerticalBillboard => CompactBillboardColumns,
-                    ParticleGeometry.Mesh or ParticleGeometry.VelocityBillboard when key.Needs3D => Extended3DColumns,
-                    _ => ExtendedColumns
-                };
+                int[] baseCols = key.Needs3D
+                    ? Extended3DColumns
+                    : key.Shape switch
+                    {
+                        ParticleGeometry.Billboard or ParticleGeometry.HorizontalBillboard or ParticleGeometry.VerticalBillboard => CompactBillboardColumns,
+                        _ => ExtendedColumns
+                    };
                 if (!key.Custom1 && !key.Custom2)
                     return baseCols;
                 int extra = (key.Custom1 ? 1 : 0) + (key.Custom2 ? 1 : 0);
@@ -257,7 +270,7 @@ namespace BrgParticle.Runtime.Rendering
                 HasValidUpload = true;
             }
 
-            public unsafe int UploadInstances(Group group, List<RenderInstance> instances, int offset, int count)
+            public unsafe int UploadInstances(Group group, List<RenderInstance> instances, int offset, int count, bool linearColorSpace)
             {
                 Count = count;
                 int vectors = Header + (group.Columns.Length - 1) * Capacity + count;
@@ -276,7 +289,9 @@ namespace BrgParticle.Runtime.Rendering
 
                         for (int i = 0; i < count; i++)
                         {
-                            var sample = instances[group.InstanceIndices[offset + i]].Sample;
+                            var inst = instances[group.InstanceIndices[offset + i]];
+                            var sample = inst.Sample;
+                            bool applyLinear = linearColorSpace && (inst.Settings == null || inst.Settings.ApplyActiveColorSpace);
                             float radius = sample.Radius;
                             float3 center = sample.Center;
                             spheres[i] = new float4(center, radius);
@@ -286,8 +301,15 @@ namespace BrgParticle.Runtime.Rendering
                             int at = Header + i;
                             if (sample.Geometry == ParticleGeometry.Trail)
                             {
+                                float4 c0 = (float4)sample.Color;
+                                float4 c1 = (float4)sample.EndColor;
+                                if (applyLinear)
+                                {
+                                    c0 = SimNoise.SrgbToLinearPreserveHdr(c0);
+                                    c1 = SimNoise.SrgbToLinearPreserveHdr(c1);
+                                }
                                 dst[at] = math.asuint((float4)sample.Start);
-                                dst[at + Capacity] = SimNoise.PackTrailQuadColors((float4)sample.Color, (float4)sample.EndColor);
+                                dst[at + Capacity] = SimNoise.PackTrailQuadColors(c0, c1);
                                 dst[at + 2 * Capacity] = math.asuint((float4)sample.End);
                                 dst[at + 3 * Capacity] = math.asuint((float4)sample.TangentA);
                                 dst[at + 4 * Capacity] = math.asuint((float4)sample.TangentB);
@@ -297,20 +319,23 @@ namespace BrgParticle.Runtime.Rendering
                             {
                                 float age = sample.Extra.y;
                                 float frame = group.Key.TilesX * group.Key.TilesY > 1
-                                    ? math.saturate(age) * (group.Key.TilesX * group.Key.TilesY - 1)
+                                    ? math.clamp(age, 0f, 1f - 1e-5f) * (group.Key.TilesX * group.Key.TilesY)
                                     : 0f;
+                                float4 col = (float4)sample.Color;
+                                if (applyLinear)
+                                    col = SimNoise.SrgbToLinearPreserveHdr(col);
                                 dst[at] = math.asuint((float4)sample.Start);
-                                dst[at + Capacity] = SimNoise.PackCompactInstance((float4)sample.Color, sample.Extra.x, age, frame, sample.Extra.w);
-                                for (int c = 2; c < cols.Length; c++)
+                                dst[at + Capacity] = SimNoise.PackCompactInstance(col, sample.Extra.x, age, frame, sample.Extra.w);
+                                for (int colIdx = 2; colIdx < cols.Length; colIdx++)
                                 {
-                                    int colId = cols[c];
+                                    int colId = cols[colIdx];
                                     float4 val = colId switch
                                     {
                                         2 => sample.Geometry == ParticleGeometry.Mesh ? (float4)sample.TangentA :
                                              sample.Geometry == ParticleGeometry.AxialBillboard ? (float4)sample.TangentB : (float4)sample.End,
                                         _ => float4.zero
                                     };
-                                    dst[at + c * Capacity] = math.asuint(val);
+                                    dst[at + colIdx * Capacity] = math.asuint(val);
                                 }
                             }
                         }
@@ -420,7 +445,7 @@ namespace BrgParticle.Runtime.Rendering
         private NativeList<StripRangeMeta> cullStripRanges;
         private JobHandle lastCullHandle;
 
-        private bool disposed, castsShadows;
+        private bool disposed, castsShadows, linearColorSpace;
         private int frame, indexCapacity, commandCapacity, sortingCapacity;
         private long bufferBytes;
         private ulong uploaded, mappedCount, droppedDrawInstances;
@@ -469,6 +494,7 @@ namespace BrgParticle.Runtime.Rendering
             cullPages = new NativeList<PageCullMeta>(128, Allocator.Persistent);
             cullStripPages = new NativeList<StripPageCullMeta>(32, Allocator.Persistent);
             cullStripRanges = new NativeList<StripRangeMeta>(64, Allocator.Persistent);
+            linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
 
             brg = new BatchRendererGroup(OnPerformCulling, IntPtr.Zero);
             brg.SetEnabledViewTypes(new[] { BatchCullingViewType.Camera });
@@ -478,7 +504,9 @@ namespace BrgParticle.Runtime.Rendering
 
         private static bool IsCustomBrgMaterial(Material source, in DrawKey key, bool trailStrip)
         {
-            if (source == null || source.shader == null || trailStrip)
+            if (source == null || source.shader == null)
+                return false;
+            if (trailStrip && !string.Equals(source.GetTag("BrgTrailStrip", false), "True", StringComparison.OrdinalIgnoreCase))
                 return false;
             bool isBrg = string.Equals(source.GetTag("BrgParticle", false), "True", StringComparison.OrdinalIgnoreCase) ||
                          source.HasProperty(PropertyIds[0]) || source.HasProperty(PropertyIds[1]);
@@ -506,7 +534,17 @@ namespace BrgParticle.Runtime.Rendering
                     hideFlags = HideFlags.HideAndDontSave
                 };
                 if (custom.HasProperty(IdParticleKind)) custom.SetFloat(IdParticleKind, (int)key.Shape);
-                if (key.Shape != ParticleGeometry.Billboard)
+                if (custom.HasProperty(IdRenderAlignment)) custom.SetFloat(IdRenderAlignment, (int)key.RenderAlignment);
+                if (custom.HasProperty(IdMeshFlipIsUv)) custom.SetFloat(IdMeshFlipIsUv, key.MeshFlipIsUv ? 1f : 0f);
+                if (trailStrip)
+                {
+                    custom.EnableKeyword("BRGPARTICLE_TRAIL_STRIP");
+                    if (custom.HasProperty(IdCull)) custom.SetFloat(IdCull, 0f);
+                }
+                else
+                    custom.DisableKeyword("BRGPARTICLE_TRAIL_STRIP");
+                if (key.Shape != ParticleGeometry.Billboard || key.Needs3D ||
+                    (key.RenderAlignment != ParticleRenderAlignment.Auto && key.RenderAlignment != ParticleRenderAlignment.View))
                     custom.EnableKeyword("BRGPARTICLE_GEOM_EXTENDED");
                 else
                     custom.DisableKeyword("BRGPARTICLE_GEOM_EXTENDED");
@@ -542,6 +580,7 @@ namespace BrgParticle.Runtime.Rendering
             if (trailStrip && !forwardStrip)
                 material.EnableKeyword("BRGPARTICLE_TRAIL_STRIP");
 
+            bool opaque = key.Blend == ParticleBlend.Opaque;
             bool clip = key.Blend == ParticleBlend.AlphaClip;
             if (clip)
                 material.EnableKeyword("_ALPHATEST_ON");
@@ -554,13 +593,16 @@ namespace BrgParticle.Runtime.Rendering
 
             // Compact billboard fast shader path for ALL single-tile, non-soft, unlit facing billboards (Additive, Alpha, DepthBuckets, SceneSortedAlpha, AlphaClip)!
             if (!trailStrip && key.Shape == ParticleGeometry.Billboard &&
-                key.Blend != ParticleBlend.WeightedOit && key.Blend != ParticleBlend.Distortion &&
+                (key.RenderAlignment == ParticleRenderAlignment.Auto || key.RenderAlignment == ParticleRenderAlignment.View) &&
+                !key.Needs3D && !opaque && key.Blend != ParticleBlend.WeightedOit && key.Blend != ParticleBlend.Distortion &&
                 key.Soft == 0 && !key.Lit && key.TilesX == 1 && key.TilesY == 1)
                 material.EnableKeyword("BRGPARTICLE_COMPACT_BILLBOARD");
 
             if (key.Source != null)
             {
-                int texId = key.Source.HasProperty(IdBaseMap) ? IdBaseMap : IdMainTex;
+                int texId = (key.Source.HasProperty(IdBaseMap) && key.Source.GetTexture(IdBaseMap) != null)
+                    ? IdBaseMap
+                    : (key.Source.HasProperty(IdMainTex) ? IdMainTex : IdBaseMap);
                 if (key.Source.HasProperty(texId))
                 {
                     material.SetTexture(IdBaseMap, key.Source.GetTexture(texId));
@@ -571,18 +613,29 @@ namespace BrgParticle.Runtime.Rendering
                     material.SetColor(IdBaseColor, key.Source.GetColor(IdBaseColor));
                 else if (key.Source.HasProperty(IdColor))
                     material.SetColor(IdBaseColor, key.Source.GetColor(IdColor));
+                if (material.HasProperty(IdCull))
+                {
+                    if (trailStrip)
+                        material.SetFloat(IdCull, 0f);
+                    else if (key.Source.HasProperty(IdCull))
+                        material.SetFloat(IdCull, key.Source.GetFloat(IdCull));
+                    else if (key.Source.HasProperty(IdCullMode))
+                        material.SetFloat(IdCull, key.Source.GetFloat(IdCullMode));
+                }
             }
-            material.SetFloat(IdSrc, (float)(clip ? BlendMode.One : BlendMode.SrcAlpha));
-            material.SetFloat(IdDst, (float)(clip ? BlendMode.Zero : key.Blend == ParticleBlend.Additive
+            material.SetFloat(IdSrc, (float)(clip || opaque ? BlendMode.One : BlendMode.SrcAlpha));
+            material.SetFloat(IdDst, (float)(clip || opaque ? BlendMode.Zero : key.Blend == ParticleBlend.Additive
                 ? BlendMode.One : BlendMode.OneMinusSrcAlpha));
-            material.SetFloat(IdZWrite, clip ? 1 : 0);
+            material.SetFloat(IdZWrite, clip || opaque ? 1 : 0);
             material.SetFloat(IdCutoff, clip ? (key.Source != null && key.Source.HasProperty(IdCutoff) ? key.Source.GetFloat(IdCutoff) : .5f) : 0.5f);
             material.SetFloat(IdParticleKind, (int)key.Shape);
+            if (material.HasProperty(IdRenderAlignment)) material.SetFloat(IdRenderAlignment, (int)key.RenderAlignment);
+            if (material.HasProperty(IdMeshFlipIsUv)) material.SetFloat(IdMeshFlipIsUv, key.MeshFlipIsUv ? 1f : 0f);
             material.SetFloat(IdParticleLit, key.Lit ? 1 : 0);
             material.SetFloat(IdSoftDistance, key.Soft);
             material.SetVector(IdTiles, new Vector4(key.TilesX, key.TilesY, 0, 0));
             material.SetVector(IdPivotOffset, key.Pivot);
-            material.renderQueue = clip ? (int)RenderQueue.AlphaTest :
+            material.renderQueue = opaque ? (int)RenderQueue.Geometry : clip ? (int)RenderQueue.AlphaTest :
                 key.Source != null && key.Source.renderQueue > (int)RenderQueue.GeometryLast
                     ? key.Source.renderQueue : (int)RenderQueue.Transparent;
             return material;
@@ -591,6 +644,9 @@ namespace BrgParticle.Runtime.Rendering
         // Phase 1 of Publish: prepare frame, collect retired, reset per-frame active lists.
         public void BeginFrame()
         {
+#if UNITY_EDITOR
+            linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
+#endif
             lock (sync)
             {
                 lastCullHandle.Complete();
@@ -755,10 +811,7 @@ namespace BrgParticle.Runtime.Rendering
                             Include(page.Bounds);
                             indexCapacity += page.Count;
                             if (group.Key.Blend == ParticleBlend.SceneSortedAlpha)
-                            {
-                                commandCapacity += page.Count;
-                                sortingCapacity += page.Count * 3;
-                            }
+                                commandCapacity += 1;
                             else
                                 commandCapacity += group.Key.Blend == ParticleBlend.DepthBuckets ? Buckets : 1;
 
@@ -798,17 +851,14 @@ namespace BrgParticle.Runtime.Rendering
                         {
                             page = group.Pages[pageSlot];
                         }
-                        uploaded += (ulong)page.UploadInstances(group, fallbackInstances, start, instancesOnPage);
+                        uploaded += (ulong)page.UploadInstances(group, fallbackInstances, start, instancesOnPage, linearColorSpace);
                         mappedCount++;
                         if (page.Count > 0)
                         {
                             Include(page.Bounds);
                             indexCapacity += instancesOnPage;
                             if (group.Key.Blend == ParticleBlend.SceneSortedAlpha)
-                            {
-                                commandCapacity += instancesOnPage;
-                                sortingCapacity += instancesOnPage * 3;
-                            }
+                                commandCapacity += 1;
                             else
                                 commandCapacity += group.Key.Blend == ParticleBlend.DepthBuckets ? Buckets : 1;
 
@@ -891,19 +941,22 @@ namespace BrgParticle.Runtime.Rendering
                 ParticleRendererFeature.RegisterDemand(this, demand);
                 brg.SetGlobalBounds(includesBounds ? aggregate : new Bounds(Vector3.zero, Vector3.zero));
 
-                expired.Clear();
-                foreach (var pair in groups)
-                    if (frame - pair.Value.LastFrame > ExpireAfter)
-                        expired.Add(pair.Key);
-                foreach (var key in expired)
+                if ((frame & 31) == 0)
                 {
-                    var group = groups[key];
-                    foreach (var page in group.Pages)
-                        Retire(page, null);
-                    if (group.StripPage != null)
-                        Retire(group.StripPage, null);
-                    Retire(null, group);
-                    groups.Remove(key);
+                    expired.Clear();
+                    foreach (var pair in groups)
+                        if (frame - pair.Value.LastFrame > ExpireAfter)
+                            expired.Add(pair.Key);
+                    foreach (var key in expired)
+                    {
+                        var group = groups[key];
+                        foreach (var page in group.Pages)
+                            Retire(page, null);
+                        if (group.StripPage != null)
+                            Retire(group.StripPage, null);
+                        Retire(null, group);
+                        groups.Remove(key);
+                    }
                 }
             }
         }
@@ -959,8 +1012,8 @@ namespace BrgParticle.Runtime.Rendering
 
         private int PageCapacity(int count, int limit)
         {
-            int capacity = Mathf.NextPowerOfTwo(Mathf.Max(64, count));
-            capacity = Math.Min(capacity, count + Math.Max(64, count / 4));
+            int capacity = Mathf.NextPowerOfTwo(Mathf.Max(16, count));
+            capacity = Math.Min(capacity, count + Math.Max(16, count / 4));
             return Math.Min(limit, capacity);
         }
 
@@ -1173,8 +1226,9 @@ namespace BrgParticle.Runtime.Rendering
                 bool isLightView = view.viewType == BatchCullingViewType.Light;
                 var drawPtr = (BatchCullingOutputDrawCommands*)NativeArrayUnsafeUtility.GetUnsafePtr(output.drawCommands);
 
-                // Multi-threaded 4-wide SIMD parallel culling for large direct workloads (>= 4096 instances)!
-                if (!isLightView && sortingCapacity == 0 && indexCapacity >= ParallelCullThreshold && cullPages.Length > 0)
+                // Multi-threaded 4-wide SIMD parallel culling for large direct workloads (>= 4096 instances),
+                // even when SceneSortedAlpha / DepthBuckets groups coexist in the scene!
+                if (!isLightView && indexCapacity >= ParallelCullThreshold && cullPages.Length > 0)
                 {
                     var planes = PlanePack.Create(view.cullingPlanes);
                     var pagePlans = new NativeArray<PageCullPlan>(cullPages.Length, Allocator.TempJob, NativeArrayOptions.ClearMemory);
@@ -1402,6 +1456,7 @@ namespace BrgParticle.Runtime.Rendering
                     int firstCmd = draw.drawCommandCount;
                     var blend = (ParticleBlend)grp.Blend;
                     bool bucketed = blend == ParticleBlend.DepthBuckets;
+                    bool sorted = blend == ParticleBlend.SceneSortedAlpha;
 
                     for (int p = 0; p < grp.PageCount; p++)
                     {
@@ -1415,6 +1470,13 @@ namespace BrgParticle.Runtime.Rendering
                             int vis = PackedPlanes.BoxVisibility(page.BoundsCenter, page.BoundsExtents, Planes);
                             if (vis != 0)
                                 WriteBuckets4Wide(in grp, in page, vis, in PackedPlanes, Planes, CameraPosition, DefaultSplitMask, ref draw);
+                            continue;
+                        }
+                        if (sorted)
+                        {
+                            int vis = PackedPlanes.BoxVisibility(page.BoundsCenter, page.BoundsExtents, Planes);
+                            if (vis != 0)
+                                WriteSceneSortedPage(in grp, in page, vis, in PackedPlanes, Planes, CameraPosition, DefaultSplitMask, ref draw);
                             continue;
                         }
 
@@ -1517,39 +1579,25 @@ namespace BrgParticle.Runtime.Rendering
                             WriteBuckets4Wide(in grp, in page, vis, in packed, Planes, CameraPosition, mask, ref draw);
                             continue;
                         }
+                        if (sorted)
+                        {
+                            WriteSceneSortedPage(in grp, in page, vis, in packed, Planes, CameraPosition, mask, ref draw);
+                            continue;
+                        }
 
                         int offset = draw.visibleInstanceCount;
-                        if (!sorted && vis == 2)
+                        if (vis == 2)
                         {
                             FillIdentityIndices(draw.visibleInstances + offset, 0, page.Count);
                             draw.visibleInstanceCount = offset + page.Count;
                         }
-                        else if (!sorted)
+                        else
                         {
                             int written = CullSpheres4Wide(in packed, Planes, page.Spheres, 0, page.Count, draw.visibleInstances + offset);
                             draw.visibleInstanceCount = offset + written;
                         }
-                        else
-                        {
-                            float4* spheres = page.Spheres;
-                            for (int i = 0; i < page.Count; i++)
-                            {
-                                float4 s = spheres[i];
-                                if (vis != 2 && !packed.Test1(s, Planes))
-                                    continue;
-                                int at = draw.visibleInstanceCount++;
-                                draw.visibleInstances[at] = i;
-                                int v = draw.instanceSortingPositionFloatCount;
-                                draw.instanceSortingPositions[v] = s.x;
-                                draw.instanceSortingPositions[v + 1] = s.y;
-                                draw.instanceSortingPositions[v + 2] = s.z;
-                                draw.instanceSortingPositionFloatCount = v + 3;
-                                AddCmd(in grp, page.BatchId, grp.MeshId, grp.MaterialId, at, 1, mask,
-                                    BatchDrawCommandFlags.HasSortingPosition, v, ref draw);
-                            }
-                        }
 
-                        if (!sorted && draw.visibleInstanceCount > offset)
+                        if (draw.visibleInstanceCount > offset)
                         {
                             int dist = (int)math.round(math.distance(page.BoundsCenter, CameraPosition));
                             AddCmd(in grp, page.BatchId, grp.MeshId, grp.MaterialId, offset,
@@ -1562,7 +1610,7 @@ namespace BrgParticle.Runtime.Rendering
 
                     int cmdCount = draw.drawCommandCount - firstCmd;
                     if (cmdCount > 0)
-                        AddDrawRange(in grp, firstCmd, cmdCount, sorted, ref draw);
+                        AddDrawRange(in grp, firstCmd, cmdCount, false, ref draw);
                 }
             }
 
@@ -1627,6 +1675,128 @@ namespace BrgParticle.Runtime.Rendering
                 if (count > 0)
                     AddCmd(in grp, sp.BatchId, range.MeshId, grp.StripMaterialId, offset, count,
                         defaultSplitMask, BatchDrawCommandFlags.None, dist, ref draw);
+            }
+        }
+
+        // Exact back-to-front per-particle depth sorting within ONE instanced BatchDrawCommand
+        // (matches Unity Native ParticleSystemSortMode.Distance without emitting 1 draw call per particle!).
+        private static unsafe void WriteSceneSortedPage(in GroupCullMeta grp, in PageCullMeta page, int vis,
+            in PlanePack packed, NativeArray<Plane> planes, float3 cameraPosition,
+            ushort splitMask, ref BatchCullingOutputDrawCommands draw)
+        {
+            var sortKeys = new NativeArray<ulong>(page.Count, Allocator.Temp, NativeArrayOptions.UninitializedMemory);
+            ulong* keys = (ulong*)NativeArrayUnsafeUtility.GetUnsafePtr(sortKeys);
+            float4* spheres = page.Spheres;
+            int count = 0;
+
+            if (vis == 2)
+            {
+                for (int i = 0; i < page.Count; i++)
+                {
+                    float4 s = spheres[i];
+                    if (s.w < 0f)
+                        continue;
+                    float distSq = math.distancesq(s.xyz, cameraPosition);
+                    // Non-negative float bits are monotonic; bitwise NOT yields descending (farthest-first) ascending sort order!
+                    keys[count++] = ((ulong)~math.asuint(distSq) << 32) | (uint)i;
+                }
+            }
+            else
+            {
+                int i = 0;
+                int limit4 = page.Count & ~3;
+                for (; i < limit4; i += 4)
+                {
+                    float4 s0 = spheres[i], s1 = spheres[i + 1], s2 = spheres[i + 2], s3 = spheres[i + 3];
+                    bool4 vis4 = packed.Test4(s0, s1, s2, s3, planes);
+                    if (vis4.x) keys[count++] = ((ulong)~math.asuint(math.distancesq(s0.xyz, cameraPosition)) << 32) | (uint)i;
+                    if (vis4.y) keys[count++] = ((ulong)~math.asuint(math.distancesq(s1.xyz, cameraPosition)) << 32) | (uint)(i + 1);
+                    if (vis4.z) keys[count++] = ((ulong)~math.asuint(math.distancesq(s2.xyz, cameraPosition)) << 32) | (uint)(i + 2);
+                    if (vis4.w) keys[count++] = ((ulong)~math.asuint(math.distancesq(s3.xyz, cameraPosition)) << 32) | (uint)(i + 3);
+                }
+                for (; i < page.Count; i++)
+                {
+                    float4 s = spheres[i];
+                    if (packed.Test1(s, planes))
+                        keys[count++] = ((ulong)~math.asuint(math.distancesq(s.xyz, cameraPosition)) << 32) | (uint)i;
+                }
+            }
+
+            if (count > 0)
+            {
+                if (count > 1)
+                    SortUlongKeys(keys, count);
+                int offset = draw.visibleInstanceCount;
+                int* visDst = draw.visibleInstances + offset;
+                for (int k = 0; k < count; k++)
+                    visDst[k] = (int)(keys[k] & 0xFFFFFFFFu);
+                draw.visibleInstanceCount = offset + count;
+
+                int dist = (int)math.round(math.distance(page.BoundsCenter, cameraPosition));
+                AddCmd(in grp, page.BatchId, grp.MeshId, grp.MaterialId, offset, count, splitMask,
+                    BatchDrawCommandFlags.None, dist, ref draw);
+            }
+            sortKeys.Dispose();
+        }
+
+        // Iterative Burst quicksort with median-of-three pivot + insertion sort tail (zero recursion stack risk).
+        private static unsafe void SortUlongKeys(ulong* arr, int count)
+        {
+            int* stackL = stackalloc int[64];
+            int* stackR = stackalloc int[64];
+            int sp = 0;
+            stackL[0] = 0;
+            stackR[0] = count - 1;
+            sp = 1;
+
+            while (sp > 0)
+            {
+                sp--;
+                int lo = stackL[sp];
+                int hi = stackR[sp];
+                while (hi - lo > 16)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (arr[mid] < arr[lo]) { ulong t = arr[lo]; arr[lo] = arr[mid]; arr[mid] = t; }
+                    if (arr[hi] < arr[lo]) { ulong t = arr[lo]; arr[lo] = arr[hi]; arr[hi] = t; }
+                    if (arr[hi] < arr[mid]) { ulong t = arr[mid]; arr[mid] = arr[hi]; arr[hi] = t; }
+                    ulong pivot = arr[mid];
+
+                    int i = lo, j = hi;
+                    while (i <= j)
+                    {
+                        while (arr[i] < pivot) i++;
+                        while (arr[j] > pivot) j--;
+                        if (i <= j)
+                        {
+                            ulong t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+                            i++; j--;
+                        }
+                    }
+
+                    // Push larger partition, loop on smaller to guarantee O(log N) stack depth!
+                    if (j - lo < hi - i)
+                    {
+                        if (i < hi && sp < 64) { stackL[sp] = i; stackR[sp] = hi; sp++; }
+                        hi = j;
+                    }
+                    else
+                    {
+                        if (lo < j && sp < 64) { stackL[sp] = lo; stackR[sp] = j; sp++; }
+                        lo = i;
+                    }
+                }
+                for (int i = lo + 1; i <= hi; i++)
+                {
+                    ulong key = arr[i];
+                    int j = i - 1;
+                    while (j >= lo && arr[j] > key)
+                    {
+                        arr[j + 1] = arr[j];
+                        j--;
+                    }
+                    arr[j + 1] = key;
+                }
             }
         }
 

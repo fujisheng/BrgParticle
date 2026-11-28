@@ -149,6 +149,15 @@ namespace BrgParticle.Runtime.Rendering
             });
         }
 
+        public void ExecuteComputePass(CommandBuffer cmd, Camera camera)
+        {
+            if (!gpuRelevant || gpu == null || gpuGroups.Count == 0)
+                return;
+            if (!gpu.TryGetView(camera.GetInstanceID(), out var view) || !view.PendingCull)
+                return;
+            gpu.RecordViewCull(cmd, view, gpuGroups.Count, trailGroups, camera.stereoEnabled);
+        }
+
         internal bool TryReadGpuTrailTriangles(Camera camera, out long triangles)
         {
             triangles = 0;

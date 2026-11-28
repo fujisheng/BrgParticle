@@ -2,6 +2,7 @@
 #define BRGPARTICLE_INPUT_INCLUDED
 
 #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
 
 // Public DOTS Instancing contract for BRG Particle v2.0.
 // Compatible with Desktop (Metal / D3D12 / Vulkan), iOS (Metal), and Android (Vulkan).
@@ -43,10 +44,38 @@ half4 BrgUnpackHalf4(uint2 packed)
     return half4(BrgUnpackHalf2(packed.x), BrgUnpackHalf2(packed.y));
 }
 
+half4 BrgGammaToLinearColor(half4 c)
+{
+    return c;
+}
+
 float3 BrgSafeNormalize(float3 v, float3 fallback)
 {
     float d = dot(v, v);
     return d > 1e-10 ? v * rsqrt(max(d, 1e-10)) : fallback;
+}
+
+float3 BrgTransformVelocityBillboard(
+    float3 posOS,
+    float3 centerWS,
+    float3 viewNormal,
+    float3 fallbackRight,
+    float3 fallbackUp,
+    float size,
+    float4 velStretch,
+    float4 stretchParams,
+    float3 pivotOffset)
+{
+    float width = stretchParams.w > 0.5 ? stretchParams.x : size;
+    float baseLen = stretchParams.w > 0.5 ? stretchParams.y : size;
+    float lengthMul = stretchParams.w > 0.5 ? stretchParams.z : 1.0;
+    float speedLen = length(velStretch.xyz);
+    float totalLen = max(0.0, baseLen * lengthMul + speedLen * velStretch.w);
+    float3 velDir = BrgSafeNormalize(velStretch.xyz, fallbackUp);
+    float3 sideDir = BrgSafeNormalize(cross(viewNormal, velDir), fallbackRight);
+    float alongVel = (-posOS.x - 0.5) * totalLen + pivotOffset.y * (baseLen * lengthMul);
+    float acrossSide = (posOS.y + pivotOffset.x) * width;
+    return centerWS + velDir * alongVel + sideDir * acrossSide;
 }
 
 float3 BrgRotateQuaternion(float3 v, float4 q)
@@ -73,6 +102,7 @@ struct BrgParticleInstance
     half   age01;
     float  flipbookFrame;
     half   randomSeed;
+    half2  flipUV;
 };
 
 BrgParticleInstance BrgDecodeCompactInstance()
@@ -86,12 +116,13 @@ BrgParticleInstance BrgDecodeCompactInstance()
 
     BrgParticleInstance inst;
     inst.position      = posSize.xyz;
-    inst.size          = posSize.w;
-    inst.color         = half4(rg, ba);
+    inst.flipUV        = half2(posSize.w < 0.0 ? -1.0h : 1.0h, frmSeed.y < 0.0 ? -1.0h : 1.0h);
+    inst.size          = abs(posSize.w);
+    inst.color         = BrgGammaToLinearColor(half4(rg, ba));
     inst.rotZ          = (float)rotAge.x;
     inst.age01         = rotAge.y;
     inst.flipbookFrame = (float)frmSeed.x;
-    inst.randomSeed    = frmSeed.y;
+    inst.randomSeed    = abs(frmSeed.y);
     return inst;
 }
 

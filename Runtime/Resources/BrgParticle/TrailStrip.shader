@@ -7,6 +7,8 @@ Shader "BrgParticle/TrailStrip"
         [HideInInspector] _Tiles("Tiles", Vector) = (1, 1, 0, 0)
         [HideInInspector] _PivotOffset("Pivot Offset", Vector) = (0, 0, 0, 0)
         [HideInInspector] _ParticleKind("Primitive", Float) = 4
+        [HideInInspector] _RenderAlignment("Alignment", Float) = 0
+        [HideInInspector] _MeshFlipIsUv("Mesh Flip UV", Float) = 0
         [HideInInspector] _ParticleLit("Lit", Float) = 0
         [HideInInspector] _SoftDistance("Depth Fade", Float) = 0
         [HideInInspector] _Cutoff("Alpha Clip", Float) = 0.5

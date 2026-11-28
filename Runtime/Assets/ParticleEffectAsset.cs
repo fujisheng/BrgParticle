@@ -5,9 +5,11 @@ namespace BrgParticle
 {
     public enum ParticleBackend { Automatic, Burst, Compute }
     public enum ParticleSpace { World, Local, Custom }
-    public enum EmissionShape { Point, Box, Sphere, Cone, MeshSurface, Hemisphere, Circle, Edge, Donut }
+    public enum EmissionShape { Point, Box, Sphere, Cone, MeshSurface, Hemisphere, Circle, Edge, Donut, Rectangle, BoxEdge }
     public enum ParticleGeometry { Billboard, AxialBillboard, VelocityBillboard, Mesh, Trail, HorizontalBillboard, VerticalBillboard }
-    public enum ParticleBlend { Alpha, Additive, WeightedOit, DepthBuckets, SceneSortedAlpha, AlphaClip, Distortion }
+    public enum ParticleBlend { Alpha, Additive, WeightedOit, DepthBuckets, SceneSortedAlpha, AlphaClip, Distortion, Opaque }
+    public enum ParticleRenderAlignment { Auto = 0, View = 1, World = 2, Local = 3, Facing = 4, Velocity = 5 }
+    public enum ShapeArcMode { Random = 0, Loop = 1, PingPong = 2, BurstSpread = 3 }
     public enum ParticleCollision { Disabled, Plane, Sphere, Box, Scene }
     public enum ParticleEventType { Birth, Death, Collision }
     public enum ParticleTrailMode { Off, Particle, Emitter, Ribbon }
@@ -69,8 +71,11 @@ namespace BrgParticle
         public Vector3 Axis;
         public TrailTextureMode TextureMode;
         [Min(.001f)] public float TileLength = 1f;
+        public bool SizeAffectsWidth;
+        public bool InheritParticleColor = true;
         public AnimationCurve WidthOverLength = AnimationCurve.Linear(0, 1, 1, 0);
         public Gradient ColorOverLength = new Gradient();
+        public Gradient ColorOverLifetime = new Gradient();
         public Material Material;
 
         internal ParticleTrailSettings Snapshot()
@@ -80,6 +85,8 @@ namespace BrgParticle
                 copy.WidthOverLength = CopyCurve(WidthOverLength);
             if (ColorOverLength != null)
                 copy.ColorOverLength = CopyGradient(ColorOverLength);
+            if (ColorOverLifetime != null)
+                copy.ColorOverLifetime = CopyGradient(ColorOverLifetime);
             return copy;
         }
 
@@ -121,7 +128,10 @@ namespace BrgParticle
         public bool OnlySubEmitter;
         [Min(.001f)] public float Duration = 2f;
         [Min(0)] public float StartDelay;
+        [Min(0)] public float SimulationSpeed = 1f;
         [Min(0)] public float Rate = 15f;
+        public bool UseRateOverTimeCurve;
+        public AnimationCurve RateOverTimeCurve = AnimationCurve.Constant(0, 1, 1);
         [Min(0)] public float RateOverDistance;
         [Min(1)] public int MaxParticles = 1024;
         public int Priority;
@@ -131,10 +141,19 @@ namespace BrgParticle
         public EmissionShape Shape;
         public ParticleShapeEmitFrom ShapeEmitFrom;
         public Vector3 ShapeSize = Vector3.one;
+        public Vector3 ShapeScale = Vector3.one;
+        public Vector3 ShapeOffset;
+        public Vector3 ShapeRotation;
+        public bool ShapeZForward;
+        [Range(0, 1)] public float ShapeSphericalDirection;
+        [Min(0)] public float ShapeRandomPosition;
         [Min(0)] public float ShapeRadius;
+        [Range(0, 1)] public float ShapeRadiusThickness = 1f;
         [Min(0)] public float ShapeLength;
         [Min(0)] public float DonutRadius = .2f;
         [Range(0, 360)] public float ShapeArc = 360f;
+        public ShapeArcMode ShapeArcMode = ShapeArcMode.Random;
+        [Range(0, 1)] public float ShapeArcSpread;
         [Range(0, 180)] public float ConeAngle = 25;
         public bool AlignToDirection;
         [Range(0, 1)] public float RandomizeDirection;
@@ -142,29 +161,50 @@ namespace BrgParticle
 
         // Initial particle properties
         public Vector2 Lifetime = new Vector2(1f, 2f);
+        public bool UseStartLifetimeCurve;
+        public AnimationCurve StartLifetimeCurve = AnimationCurve.Constant(0, 1, 1);
         public Vector2 Speed = new Vector2(1f, 2f);
+        public bool UseStartSpeedCurve;
+        public AnimationCurve StartSpeedCurve = AnimationCurve.Constant(0, 1, 1);
         public Vector2 Size = new Vector2(.2f, .3f);
+        public bool UseStartSizeCurve;
+        public AnimationCurve StartSizeCurve = AnimationCurve.Constant(0, 1, 1);
         public bool Use3DStartSize;
         public Vector3 StartSize3DMin = new Vector3(.2f, .2f, .2f);
         public Vector3 StartSize3DMax = new Vector3(.3f, .3f, .3f);
         public Vector2 Angle;
+        [Range(0, 1)] public float FlipRotation;
+        public Vector3 FlipAxes;
         public bool Use3DStartRotation;
         public Vector3 StartRotation3DMin;
         public Vector3 StartRotation3DMax;
         [ColorUsage(true, true)] public Color StartColor = Color.white;
         public bool UseRandomStartColor;
         [ColorUsage(true, true)] public Color StartColorMax = Color.white;
+        public bool UseStartColorGradient;
+        public bool StartColorRandomFromGradient;
+        public Gradient StartColorGradient = new Gradient();
+        public bool ApplyActiveColorSpace = true;
 
         // Forces, velocity, drag, limit, inherit
         public Vector3 Force;
         public float GravityModifier;
+        public bool UseRandomGravityModifier;
+        public float GravityModifierMax;
         [Min(0)] public float Drag;
+        public bool DragMultiplyBySize;
+        public bool DragMultiplyByVelocity;
         public bool UseVelocityOverLifetimeModule;
         public ParticleSpace VelocitySpace = ParticleSpace.Local;
         public AnimationCurve VelocityLinearX = AnimationCurve.Constant(0, 1, 0);
         public AnimationCurve VelocityLinearY = AnimationCurve.Constant(0, 1, 0);
         public AnimationCurve VelocityLinearZ = AnimationCurve.Constant(0, 1, 0);
         public Vector3 VelocityOrbital;
+        public Vector3 VelocityOrbitalOffset;
+        public bool UseVelocityOrbitalCurves;
+        public AnimationCurve VelocityOrbitalX = AnimationCurve.Constant(0, 1, 0);
+        public AnimationCurve VelocityOrbitalY = AnimationCurve.Constant(0, 1, 0);
+        public AnimationCurve VelocityOrbitalZ = AnimationCurve.Constant(0, 1, 0);
         public float VelocityRadial;
 
         public bool UseLimitVelocity;
@@ -172,6 +212,9 @@ namespace BrgParticle
         public bool UseSeparateLimitAxes;
         public Vector3 SpeedLimit3D = Vector3.one;
         [Range(0, 1)] public float LimitDampen = .5f;
+        public bool UseLimitVelocityCurve;
+        public AnimationCurve SpeedLimitCurve = AnimationCurve.Constant(0, 1, 1);
+        public AnimationCurve LimitDragCurve = AnimationCurve.Constant(0, 1, 0);
 
         public bool UseInheritVelocity;
         public ParticleInheritVelocityMode InheritVelocityMode;
@@ -197,17 +240,27 @@ namespace BrgParticle
         // Lifetime & by-speed curves
         public AnimationCurve VelocityOverLifetime = AnimationCurve.Constant(0, 1, 1);
         public AnimationCurve SizeOverLifetime = AnimationCurve.Constant(0, 1, 1);
+        public bool UseRandomSizeOverLifetime;
+        public AnimationCurve SizeOverLifetimeMax = AnimationCurve.Constant(0, 1, 1);
         public bool Use3DSizeOverLifetime;
         public AnimationCurve SizeOverLifetimeX = AnimationCurve.Constant(0, 1, 1);
         public AnimationCurve SizeOverLifetimeY = AnimationCurve.Constant(0, 1, 1);
         public AnimationCurve SizeOverLifetimeZ = AnimationCurve.Constant(0, 1, 1);
         public AnimationCurve RotationOverLifetime = AnimationCurve.Constant(0, 1, 0);
         public bool UseAngularVelocity;
+        public bool UseRandomRotationOverLifetime;
+        public AnimationCurve RotationOverLifetimeMax = AnimationCurve.Constant(0, 1, 0);
         public bool Use3DRotationOverLifetime;
+        public bool UseRandom3DRotationOverLifetime;
         public AnimationCurve RotationOverLifetimeX = AnimationCurve.Constant(0, 1, 0);
         public AnimationCurve RotationOverLifetimeY = AnimationCurve.Constant(0, 1, 0);
         public AnimationCurve RotationOverLifetimeZ = AnimationCurve.Constant(0, 1, 0);
+        public AnimationCurve RotationOverLifetimeXMax = AnimationCurve.Constant(0, 1, 0);
+        public AnimationCurve RotationOverLifetimeYMax = AnimationCurve.Constant(0, 1, 0);
+        public AnimationCurve RotationOverLifetimeZMax = AnimationCurve.Constant(0, 1, 0);
         public Gradient ColorOverLifetime = new Gradient();
+        public bool UseRandomColorOverLifetime;
+        public Gradient ColorOverLifetimeMax = new Gradient();
 
         public bool UseColorBySpeed;
         public Gradient ColorBySpeed = new Gradient();
@@ -243,7 +296,10 @@ namespace BrgParticle
         public AnimationCurve Custom2W = AnimationCurve.Constant(0, 1, 0);
 
         // Renderer & Texture Sheet Animation
+        public bool RenderParticles = true;
         public ParticleGeometry Geometry;
+        public ParticleRenderAlignment RenderAlignment = ParticleRenderAlignment.Auto;
+        public bool MeshFlipIsUv;
         public ParticleBlend Blend = ParticleBlend.Additive;
         public bool AdditiveBeforeOit;
         public Mesh Mesh;
@@ -261,7 +317,11 @@ namespace BrgParticle
         [Min(0)] public float FlipbookFps;
         public bool FlipbookBlending = true;
         public bool FlipbookSingleRow;
+        public bool FlipbookRandomRow;
         [Min(0)] public int FlipbookRow;
+        public bool FlipbookUseFrameCurve;
+        public AnimationCurve FlipbookFrameOverTime = AnimationCurve.Linear(0, 0, 1, 1);
+        public bool FlipbookStaticRandomFrame;
         [Min(0)] public float SoftDistance;
         public bool Lit;
         public bool CastShadows;
@@ -270,7 +330,7 @@ namespace BrgParticle
         public ParticleTrailSettings Trail = new ParticleTrailSettings();
 
         public bool Needs3DTransform =>
-            Use3DStartSize || Use3DStartRotation || Use3DSizeOverLifetime || Use3DRotationOverLifetime;
+            Use3DStartSize || Use3DStartRotation || Use3DSizeOverLifetime || Use3DRotationOverLifetime || UseRandom3DRotationOverLifetime;
 
         internal ParticleEmitterSettings Snapshot()
         {
@@ -278,13 +338,26 @@ namespace BrgParticle
             copy.Bursts = Bursts != null ? (ParticleBurst[])Bursts.Clone() : Array.Empty<ParticleBurst>();
             copy.SubEmitters = SubEmitters != null ? (SubEmitter[])SubEmitters.Clone() : Array.Empty<SubEmitter>();
             copy.Trail = Trail?.Snapshot();
+            copy.RateOverTimeCurve = ParticleTrailSettings.CopyCurve(RateOverTimeCurve);
+            copy.StartLifetimeCurve = ParticleTrailSettings.CopyCurve(StartLifetimeCurve);
+            copy.StartSpeedCurve = ParticleTrailSettings.CopyCurve(StartSpeedCurve);
+            copy.StartSizeCurve = ParticleTrailSettings.CopyCurve(StartSizeCurve);
+            copy.StartColorGradient = ParticleTrailSettings.CopyGradient(StartColorGradient);
             copy.VelocityOverLifetime = ParticleTrailSettings.CopyCurve(VelocityOverLifetime);
             copy.SizeOverLifetime = ParticleTrailSettings.CopyCurve(SizeOverLifetime);
+            copy.SizeOverLifetimeMax = ParticleTrailSettings.CopyCurve(SizeOverLifetimeMax);
             copy.RotationOverLifetime = ParticleTrailSettings.CopyCurve(RotationOverLifetime);
+            copy.RotationOverLifetimeMax = ParticleTrailSettings.CopyCurve(RotationOverLifetimeMax);
             copy.ColorOverLifetime = ParticleTrailSettings.CopyGradient(ColorOverLifetime);
+            copy.ColorOverLifetimeMax = ParticleTrailSettings.CopyGradient(ColorOverLifetimeMax);
             copy.VelocityLinearX = ParticleTrailSettings.CopyCurve(VelocityLinearX);
             copy.VelocityLinearY = ParticleTrailSettings.CopyCurve(VelocityLinearY);
             copy.VelocityLinearZ = ParticleTrailSettings.CopyCurve(VelocityLinearZ);
+            copy.VelocityOrbitalX = ParticleTrailSettings.CopyCurve(VelocityOrbitalX);
+            copy.VelocityOrbitalY = ParticleTrailSettings.CopyCurve(VelocityOrbitalY);
+            copy.VelocityOrbitalZ = ParticleTrailSettings.CopyCurve(VelocityOrbitalZ);
+            copy.SpeedLimitCurve = ParticleTrailSettings.CopyCurve(SpeedLimitCurve);
+            copy.LimitDragCurve = ParticleTrailSettings.CopyCurve(LimitDragCurve);
             copy.ForceCurveX = ParticleTrailSettings.CopyCurve(ForceCurveX);
             copy.ForceCurveY = ParticleTrailSettings.CopyCurve(ForceCurveY);
             copy.ForceCurveZ = ParticleTrailSettings.CopyCurve(ForceCurveZ);
@@ -294,8 +367,12 @@ namespace BrgParticle
             copy.RotationOverLifetimeX = ParticleTrailSettings.CopyCurve(RotationOverLifetimeX);
             copy.RotationOverLifetimeY = ParticleTrailSettings.CopyCurve(RotationOverLifetimeY);
             copy.RotationOverLifetimeZ = ParticleTrailSettings.CopyCurve(RotationOverLifetimeZ);
+            copy.RotationOverLifetimeXMax = ParticleTrailSettings.CopyCurve(RotationOverLifetimeXMax);
+            copy.RotationOverLifetimeYMax = ParticleTrailSettings.CopyCurve(RotationOverLifetimeYMax);
+            copy.RotationOverLifetimeZMax = ParticleTrailSettings.CopyCurve(RotationOverLifetimeZMax);
             copy.ColorBySpeed = ParticleTrailSettings.CopyGradient(ColorBySpeed);
             copy.SizeBySpeed = ParticleTrailSettings.CopyCurve(SizeBySpeed);
+            copy.FlipbookFrameOverTime = ParticleTrailSettings.CopyCurve(FlipbookFrameOverTime);
             copy.Custom1X = ParticleTrailSettings.CopyCurve(Custom1X);
             copy.Custom1Y = ParticleTrailSettings.CopyCurve(Custom1Y);
             copy.Custom1Z = ParticleTrailSettings.CopyCurve(Custom1Z);

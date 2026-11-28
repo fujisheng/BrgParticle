@@ -17,6 +17,7 @@ namespace BrgParticle.Runtime.Urp
     internal interface IParticleComputeDispatch
     {
         void RecordComputePass(RenderGraph graph, Camera camera);
+        void ExecuteComputePass(CommandBuffer cmd, Camera camera);
     }
 
     public sealed class ParticleRendererFeature : ScriptableRendererFeature
@@ -161,6 +162,20 @@ namespace BrgParticle.Runtime.Urp
             for (int i = 0; i < dispatchers.Count; i++)
                 dispatchers[i].RecordComputePass(graph, camera);
         }
+
+#pragma warning disable CS0672, CS0618
+        public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+        {
+            if (dispatchers.Count == 0)
+                return;
+            var cmd = CommandBufferPool.Get("BRG Particle Compute");
+            var camera = renderingData.cameraData.camera;
+            for (int i = 0; i < dispatchers.Count; i++)
+                dispatchers[i].ExecuteComputePass(cmd, camera);
+            context.ExecuteCommandBuffer(cmd);
+            CommandBufferPool.Release(cmd);
+        }
+#pragma warning restore CS0672, CS0618
     }
 
     internal sealed class ParticleRenderPass : ScriptableRenderPass

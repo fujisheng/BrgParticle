@@ -391,6 +391,10 @@ namespace BrgParticle.Editor.Migration
 
             if (renderer != null)
             {
+                var rendererSo = new SerializedObject(renderer);
+                var applyColorSpaceProp = rendererSo.FindProperty("m_ApplyActiveColorSpace");
+                e.ApplyActiveColorSpace = applyColorSpaceProp == null || applyColorSpaceProp.boolValue;
+                e.RenderParticles = renderer.enabled && renderer.renderMode != ParticleSystemRenderMode.None;
                 e.Material = convertMaterials && !string.IsNullOrEmpty(materialDir)
                     ? ConvertMaterial(renderer.sharedMaterial, materialDir, materialCache, report, name)
                     : renderer.sharedMaterial;

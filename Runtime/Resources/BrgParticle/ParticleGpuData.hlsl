@@ -67,6 +67,23 @@ uint4 PackCompactParticleGpu(float4 color, float rotZ, float age01, float flipbo
         PackHalf2Gpu(flipbookFrame, randomSeed));
 }
 
+float SrgbChannelToLinearPreserveHdrGpu(float x)
+{
+    if (x <= 0.0) return 0.0;
+    if (x <= 0.04045) return x * (1.0 / 12.92);
+    if (x <= 1.0) return pow((x + 0.055) * (1.0 / 1.055), 2.4);
+    return x;
+}
+
+float4 SrgbToLinearPreserveHdrGpu(float4 c)
+{
+    return float4(
+        SrgbChannelToLinearPreserveHdrGpu(c.r),
+        SrgbChannelToLinearPreserveHdrGpu(c.g),
+        SrgbChannelToLinearPreserveHdrGpu(c.b),
+        c.a);
+}
+
 float3 ParticleToWorldVector(Emitter e, float3 v)
 {
     if ((e.flags & 2u) != 0u) return v;

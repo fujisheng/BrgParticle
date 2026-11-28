@@ -31,9 +31,9 @@ namespace BrgParticle
             {
                 public float4x4 SimulationMatrix, WorldToTrail;
                 public float4 Tint;
-                public float Time, MinDistance, MaxInterval, BreakDistance;
+                public float Time, MinDistance, MaxInterval, BreakDistance, Scale;
                 public int Curves;
-                public byte Flags; // bit 0: WorldSpace, bit 1: SimIdentity
+                public byte Flags; // bit 0: WorldSpace, bit 1: SimIdentity, bit 2: SizeAffectsWidth, bit 3: InheritParticleColor, bit 4: UseRandomStartColor
             }
 
             public void BeginParticleMotion(int particleCapacity)
@@ -85,15 +85,22 @@ namespace BrgParticle
                 byte flags = 0;
                 if (trail.WorldSpace) flags |= 1;
                 if (emitter.Settings.Space == ParticleSpace.World) flags |= 2;
+                if (trail.SizeAffectsWidth) flags |= 4;
+                if (trail.InheritParticleColor) flags |= 8;
+                if (emitter.Settings.UseRandomStartColor) flags |= 16;
+                float4 tint = !trail.InheritParticleColor
+                    ? new float4(1f, 1f, 1f, 1f)
+                    : ColorVector((emitter.Settings.UseRandomStartColor ? Color.white : emitter.Settings.StartColor) * emitter.AnimationTint);
                 motionStyles[emitter.Slot] = new MotionStyle
                 {
                     SimulationMatrix = emitter.SimulationMatrix,
                     WorldToTrail = trail.WorldSpace ? float4x4.identity : (float4x4)emitter.InverseEmitterMatrix,
-                    Tint = ColorVector(emitter.Settings.StartColor * emitter.AnimationTint),
+                    Tint = tint,
                     Time = emitter.Effect.TrailTime,
                     MinDistance = trail.MinDistance,
                     MaxInterval = trail.MaxSampleInterval,
                     BreakDistance = trail.BreakDistance,
+                    Scale = emitter.SimulationScale * emitter.AnimationSize,
                     Curves = emitter.Definition.CurveOffset,
                     Flags = flags
                 };
@@ -167,14 +174,23 @@ namespace BrgParticle
                     if ((style.Flags & 1) == 0)
                         pos = math.transform(style.WorldToTrail, pos);
                     Vector3 position = pos;
+                    var curve = BurstParticleSimulator.Sample(Curves, style.Curves, life.Age / life.Lifetime);
+                    float pSize = math.max(0f, life.Size * math.max(0f, curve.Size) * style.Scale);
+                    float4 c = style.Tint;
+                    if ((style.Flags & 8) != 0)
+                    {
+                        float4 mul = new float4(
+                            math.f16tof32(life.ColorRG & 0xFFFFu), math.f16tof32(life.ColorRG >> 16),
+                            math.f16tof32(life.ColorBA & 0xFFFFu), math.f16tof32(life.ColorBA >> 16));
+                        c = curve.Color * mul * style.Tint;
+                    }
                     if (work.RibbonPoint >= 0)
                     {
                         var point = Points[work.RibbonPoint];
-                        var curve = BurstParticleSimulator.Sample(Curves, style.Curves, life.Age / life.Lifetime);
-                        float4 c = curve.Color * style.Tint;
                         point.Position = position;
                         point.Color = new Color(c.x, c.y, c.z, c.w);
                         point.Time = style.Time;
+                        point.Size = pSize;
                         Points[work.RibbonPoint] = point;
                         return;
                     }
@@ -187,13 +203,11 @@ namespace BrgParticle
                         style.MaxInterval, style.BreakDistance, out distance, out breakBefore) : 1;
                     if (steps == 0)
                         return;
-                    var sample = BurstParticleSimulator.Sample(Curves, style.Curves, life.Age / life.Lifetime);
-                    float4 col = sample.Color * style.Tint;
-                    Color color = new Color(col.x, col.y, col.z, col.w);
+                    Color color = new Color(c.x, c.y, c.z, c.w);
                     for (int step = 1; step <= steps; step++)
                     {
                         var point = work.Count > 0 ? InterpolateMotion(tail, position, color, style.Time, distance,
-                            breakBefore, step / (float)steps) : new Point { ParticleSlot = -1, Position = position, Color = color, Time = style.Time };
+                            breakBefore, step / (float)steps, pSize) : new Point { ParticleSlot = -1, Position = position, Color = color, Time = style.Time, Size = pSize };
                         if (work.Count == RingLength)
                         {
                             work.First = Slot(work.First + 1);

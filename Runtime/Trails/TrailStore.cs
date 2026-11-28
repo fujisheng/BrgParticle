@@ -45,7 +45,7 @@ namespace BrgParticle
                 public int ParticleSlot;
                 public Vector3 Position;
                 public Color Color;
-                public float Time, Distance;
+                public float Time, Distance, Size;
                 public bool BreakBefore, Frozen, Gap;
             }
 
@@ -61,7 +61,7 @@ namespace BrgParticle
                 public long Id;
                 public Vector3 Position;
                 public Color Color;
-                public float Length, Cumulative, SampleDistance, Width, U;
+                public float Length, Cumulative, SampleDistance, Width, U, Size;
             }
 
             private NativeArray<Point> points;
@@ -140,10 +140,15 @@ namespace BrgParticle
                 return index;
             }
 
-            private int Locate(int trackIndex, in Track track, int ordinal) =>
-                trackIndex * slotsPerTrack + (track.First + ordinal) % slotsPerTrack;
+            private int Locate(int trackIndex, in Track track, int ordinal)
+            {
+                int idx = track.First + ordinal;
+                if (idx >= slotsPerTrack)
+                    idx -= slotsPerTrack;
+                return trackIndex * slotsPerTrack + idx;
+            }
 
-            public void SampleMotion(RuntimeEmitter emitter, long source, Vector3 world, Color color)
+            public void SampleMotion(RuntimeEmitter emitter, long source, Vector3 world, Color color, float size = 1f)
             {
                 int index = Acquire(emitter, source);
                 if (index < 0)
@@ -154,16 +159,30 @@ namespace BrgParticle
                 float now = emitter.Effect.TrailTime;
                 if (track.Count == 0)
                 {
-                    Append(index, ref track, new Point { ParticleSlot = -1, Position = position, Color = color, Time = now });
+                    Append(index, ref track, new Point { ParticleSlot = -1, Position = position, Color = color, Time = now, Size = size });
                     return;
                 }
                 var tail = points[Locate(index, track, track.Count - 1)];
                 int subdivisions = MotionSubdivisions(tail, position, now, settings.MinDistance, settings.MaxSampleInterval,
                     settings.BreakDistance, out float distance, out bool breakBefore);
+                if (subdivisions == 0)
+                {
+                    if (track.Count >= 2 && distance > 1e-6f && !breakBefore)
+                    {
+                        int headSlot = Locate(index, track, track.Count - 1);
+                        var head = points[headSlot];
+                        head.Position = position;
+                        head.Color = color;
+                        head.Time = now;
+                        head.Size = size;
+                        points[headSlot] = head;
+                    }
+                    return;
+                }
                 for (int n = 1; n <= subdivisions; n++)
                 {
                     float fraction = n / (float)subdivisions;
-                    Append(index, ref track, InterpolateMotion(tail, position, color, now, distance, breakBefore, fraction));
+                    Append(index, ref track, InterpolateMotion(tail, position, color, now, distance, breakBefore, fraction, size));
                 }
             }
 
@@ -178,13 +197,14 @@ namespace BrgParticle
             }
 
             private static Point InterpolateMotion(in Point tail, Vector3 position, Color color, float time,
-                float distance, bool breakBefore, float fraction) => new Point
+                float distance, bool breakBefore, float fraction, float size = 1f) => new Point
             {
                 ParticleSlot = -1,
                 Position = Vector3.Lerp(tail.Position, position, fraction),
                 Color = Color.LerpUnclamped(tail.Color, color, fraction),
                 Time = Mathf.Lerp(tail.Time, time, fraction),
                 Distance = breakBefore ? 0 : tail.Distance + distance * fraction,
+                Size = Mathf.Lerp(tail.Size, size, fraction),
                 BreakBefore = breakBefore
             };
 
@@ -205,7 +225,7 @@ namespace BrgParticle
                 ribbonPoints[slot] = address;
             }
 
-            public void SampleRibbon(RuntimeEmitter emitter, int slot, in ParticleLife life, Vector3 world, Color color)
+            public void SampleRibbon(RuntimeEmitter emitter, int slot, in ParticleLife life, Vector3 world, Color color, float size = 1f)
             {
                 ribbonPoints ??= new int[particleCapacity];
                 int encoded = ribbonPoints[slot];
@@ -220,6 +240,7 @@ namespace BrgParticle
                     point.Position = position;
                     point.Color = color;
                     point.Time = now;
+                    point.Size = size;
                     points[existing] = point;
                     return;
                 }
@@ -236,7 +257,7 @@ namespace BrgParticle
                     points[Locate(index, track, track.Count - 1)].Position, position) > emitter.Settings.Trail.BreakDistance;
                 int location = Append(index, ref track, new Point
                 {
-                    Particle = life.Id, ParticleSlot = slot, Position = position, Color = color, Time = now, BreakBefore = gap
+                    Particle = life.Id, ParticleSlot = slot, Position = position, Color = color, Time = now, Size = size, BreakBefore = gap
                 });
                 SetRibbonAddress(slot, location + 1);
             }
@@ -262,7 +283,8 @@ namespace BrgParticle
 
             private void PopFirst(ref Track track)
             {
-                track.First = (track.First + 1) % slotsPerTrack;
+                int next = track.First + 1;
+                track.First = next == slotsPerTrack ? 0 : next;
                 track.Count--;
             }
 
@@ -413,7 +435,7 @@ namespace BrgParticle
             }
 
             public void Capture(List<RenderInstance> output, List<TrailStrip> strips, NativeList<TrailVertex> trailVertices,
-                int prepared, bool skipDirectStrips = false)
+                int prepared, bool skipDirectStrips = false, bool linearGpu = false)
             {
                 using var marker = TrailGeometryMarker.Auto();
                 int nextPrepared = 0;
@@ -444,7 +466,7 @@ namespace BrgParticle
                         vertices[i] = new RenderPoint
                         {
                             Id = point.Id, Position = World(emitter, point), Color = point.Color,
-                            Length = length, Cumulative = distance, SampleDistance = point.Distance
+                            Length = length, Cumulative = distance, SampleDistance = point.Distance, Size = point.Size
                         };
                         previous = point;
                     }
@@ -465,16 +487,18 @@ namespace BrgParticle
                         Color color = emitter.Definition.ConstantTrailColor ? emitter.Definition.TrailColorMultiplier :
                             settings.ColorOverLength?.Evaluate(fraction) ?? Color.white;
                         point.Color = point.Color * tint * color;
-                        point.Width = emitter.Definition.ConstantTrailWidth ? halfWidth :
-                            Mathf.Max(0, settings.Width * (settings.WidthOverLength?.Evaluate(1 - fraction) ?? 1)) * .5f * scale;
-                        point.U = tile ? (tileRibbon ? point.Cumulative : point.SampleDistance) / settings.TileLength : fraction;
+                        float widthMul = settings.SizeAffectsWidth ? Mathf.Max(0f, point.Size) : 1f;
+                        point.Width = (emitter.Definition.ConstantTrailWidth ? halfWidth :
+                            Mathf.Max(0, settings.Width * (settings.WidthOverLength?.Evaluate(1 - fraction) ?? 1)) * .5f * scale) * widthMul;
+                        point.U = tile ? (tileRibbon ? point.Cumulative : point.SampleDistance) / settings.TileLength : (1f - fraction);
                     }
 
                     var axis = settings.WorldSpace ? settings.Axis : emitter.EmitterMatrix.MultiplyVector(settings.Axis);
                     var extra = new Vector4(axis.x, axis.y, axis.z, Mathf.Max(1, settings.MiterLimit));
                     if (strips != null && CanCaptureStrip(emitter))
                     {
-                        CaptureStrips(vertices.Slice(0, track.Count), emitter.Settings, extra, strips, trailVertices);
+                        CaptureStrips(vertices.Slice(0, track.Count), emitter.Settings, extra, strips, trailVertices,
+                            linearGpu && emitter.Settings.ApplyActiveColorSpace);
                         continue;
                     }
                     for (int i = 1; i < track.Count; i++)
@@ -504,7 +528,7 @@ namespace BrgParticle
             }
 
             private static void CaptureStrips(ReadOnlySpan<RenderPoint> points, ParticleEmitterSettings settings,
-                Vector4 axisAndMiter, List<TrailStrip> strips, NativeList<TrailVertex> vertices)
+                Vector4 axisAndMiter, List<TrailStrip> strips, NativeList<TrailVertex> vertices, bool linearGpu)
             {
                 int start = 0;
                 for (int end = 1; end <= points.Length; end++)
@@ -523,11 +547,14 @@ namespace BrgParticle
                         {
                             ref readonly var point = ref points[start + i];
                             Vector3 position = point.Position;
+                            var col = new Unity.Mathematics.float4(point.Color.r, point.Color.g, point.Color.b, point.Color.a);
+                            if (linearGpu)
+                                col = SimNoise.SrgbToLinearPreserveHdr(col);
                             destination[first + i] = new TrailVertex
                             {
                                 PositionWidth = new Unity.Mathematics.float4(position.x, position.y, position.z, point.Width),
-                                ColorRG = SimNoise.PackHalf2(point.Color.r, point.Color.g),
-                                ColorBA = SimNoise.PackHalf2(point.Color.b, point.Color.a),
+                                ColorRG = SimNoise.PackHalf2(col.x, col.y),
+                                ColorBA = SimNoise.PackHalf2(col.z, col.w),
                                 U = point.U
                             };
                             Vector3 extent = Vector3.one * (point.Width * axisAndMiter.w);
@@ -584,11 +611,28 @@ namespace BrgParticle
                 var effect = emitter.Effect;
                 if (effect.Paused || effect.Speed <= 0 || (only != null && effect != only))
                     continue;
-                var mode = emitter.Settings.Trail?.Mode ?? ParticleTrailMode.Off;
+                var trail = emitter.Settings.Trail;
+                var mode = trail?.Mode ?? ParticleTrailMode.Off;
+                if (mode == ParticleTrailMode.Particle || mode == ParticleTrailMode.Ribbon)
+                {
+                    if (emitter.Definition.HasTrailColorOverLifetime)
+                        parallelMotion = false;
+                }
+            }
+            for (int i = 0; i < priorityOrder.Count; i++)
+            {
+                int slot = priorityOrder[i];
+                var emitter = emitters[slot];
+                var effect = emitter.Effect;
+                if (effect.Paused || effect.Speed <= 0 || (only != null && effect != only))
+                    continue;
+                var trail = emitter.Settings.Trail;
+                var mode = trail?.Mode ?? ParticleTrailMode.Off;
                 if (mode == ParticleTrailMode.Emitter)
                 {
                     if (emitter.Alive > 0 || (effect.Playing && !emitter.EmissionFinished))
-                        trails.SampleMotion(emitter, 0, emitter.EmitterMatrix.GetColumn(3), emitter.Settings.StartColor * emitter.AnimationTint);
+                        trails.SampleMotion(emitter, 0, emitter.EmitterMatrix.GetColumn(3),
+                            trail.InheritParticleColor ? emitter.Settings.StartColor * emitter.AnimationTint : Color.white, 1f);
                 }
                 else if (emitter.Alive > 0 && (mode == ParticleTrailMode.Particle || mode == ParticleTrailMode.Ribbon))
                 {
@@ -655,14 +699,16 @@ namespace BrgParticle
                         if (keepFixedRibbons && CanKeepRibbonBirthPoint(emitter))
                             continue;
                     }
-                    var curve = BurstParticleSimulator.Sample(curveSamples, emitter.Definition.CurveOffset, life.Age / life.Lifetime);
-                    Color color = (Vector4)curve.Color;
-                    color *= emitter.Settings.StartColor * emitter.AnimationTint;
+                    float age01 = life.Age / life.Lifetime;
+                    var curve = BurstParticleSimulator.Sample(curveSamples, emitter.Definition.CurveOffset, age01);
+                    var trail = emitter.Settings.Trail;
+                    Color color = SampleParticleTrailColor(emitter, in life, in curve, trail, age01);
+                    float pSize = life.Size * Mathf.Max(0f, curve.Size) * emitter.SimulationScale * emitter.AnimationSize;
                     if (mode == ParticleTrailMode.Particle)
-                        trails.SampleMotion(emitter, life.Id, WorldPosition(emitter, slot), color);
+                        trails.SampleMotion(emitter, life.Id, WorldPosition(emitter, slot), color, pSize);
                     else
                     {
-                        trails.SampleRibbon(emitter, slot, life, WorldPosition(emitter, slot), color);
+                        trails.SampleRibbon(emitter, slot, life, WorldPosition(emitter, slot), color, pSize);
                         ribbonPointsMayHaveChanged = true;
                     }
                 }
@@ -671,23 +717,57 @@ namespace BrgParticle
                 trails.SampleQueuedParticleMotion(particles, curveSamples, ribbonPointsMayHaveChanged);
         }
 
+        private static bool HasColorOverLifetime(Gradient g)
+        {
+            if (g == null)
+                return false;
+            var ck = g.colorKeys;
+            for (int i = 0; i < ck.Length; i++)
+                if (ck[i].color != Color.white)
+                    return true;
+            var ak = g.alphaKeys;
+            for (int i = 0; i < ak.Length; i++)
+                if (!Mathf.Approximately(ak[i].alpha, 1f))
+                    return true;
+            return false;
+        }
+
+        private static Color SampleParticleTrailColor(RuntimeEmitter emitter, in ParticleLife life, in CurveSample curve, ParticleTrailSettings trail, float age01)
+        {
+            Color color = Color.white;
+            if (trail.InheritParticleColor)
+            {
+                Color mul = new Color(
+                    Mathf.HalfToFloat((ushort)(life.ColorRG & 0xFFFFu)), Mathf.HalfToFloat((ushort)(life.ColorRG >> 16)),
+                    Mathf.HalfToFloat((ushort)(life.ColorBA & 0xFFFFu)), Mathf.HalfToFloat((ushort)(life.ColorBA >> 16)));
+                Color start = emitter.Settings.UseRandomStartColor ? Color.white : emitter.Settings.StartColor;
+                color = (Color)(Vector4)curve.Color * mul * start * emitter.AnimationTint;
+            }
+            if (trail.ColorOverLifetime != null)
+                color *= trail.ColorOverLifetime.Evaluate(age01);
+            return color;
+        }
+
         // A live Ribbon point's retention clock starts when its source dies.
         private static bool CanKeepRibbonBirthPoint(RuntimeEmitter emitter) =>
             emitter.Definition.FixedWorldRibbon && emitter.AnimationParameters is null;
 
         partial void OnParticleBirth(RuntimeEmitter emitter, int slot)
         {
-            var mode = emitter.Settings.Trail?.Mode ?? ParticleTrailMode.Off;
+            var trail = emitter.Settings.Trail;
+            var mode = trail?.Mode ?? ParticleTrailMode.Off;
             if (mode != ParticleTrailMode.Particle && mode != ParticleTrailMode.Ribbon)
                 return;
             trails ??= new TrailStore(budget, particles.SlotCapacity);
             var life = particles.Life[slot];
-            var color = emitter.Settings.StartColor * emitter.AnimationTint * (emitter.Settings.ColorOverLifetime?.Evaluate(0) ?? Color.white);
+            var curve = curves.AsArray()[emitter.Definition.CurveOffset];
+            Color color = SampleParticleTrailColor(emitter, in life, in curve, trail, 0f);
+            float pSize = life.Size * Mathf.Max(0f, curve.Size) * emitter.SimulationScale * emitter.AnimationSize;
             Vector3 position = WorldPosition(emitter, slot);
             if (mode == ParticleTrailMode.Particle)
-                trails.SampleMotion(emitter, life.Id, position, color);
+                trails.SampleMotion(emitter, life.Id, position, color, pSize);
             else
-                trails.SampleRibbon(emitter, slot, life, position, color);
+                trails.SampleRibbon(emitter, slot, life, position, color, pSize);
         }
 
         partial void OnParticleDeath(RuntimeEmitter emitter, int slot) => trails?.Death(emitter, slot, particles.Life[slot].Id);

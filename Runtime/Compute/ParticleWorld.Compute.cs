@@ -29,8 +29,21 @@ namespace BrgParticle
             bool automatic = effect.Backend == ParticleBackend.Automatic;
             bool linked = false;
             for (int i = 0; i < effect.EmitterCount; i++)
-                if (effect.Emitters[i].Settings.SubEmitters != null && effect.Emitters[i].Settings.SubEmitters.Length > 0)
+            {
+                var subs = effect.Emitters[i].Settings.SubEmitters;
+                if (subs != null && subs.Length > 0)
+                {
                     linked = true;
+                    for (int s = 0; s < subs.Length; s++)
+                    {
+                        if (subs[s].Event != ParticleEventType.Birth)
+                            continue;
+                        var ts = effect.Emitters[subs[s].EmitterIndex].Settings;
+                        if (ts.Rate > 0f || ts.RateOverDistance > 0f || ts.UseRateOverTimeCurve)
+                            return;
+                    }
+                }
+            }
 
             for (int i = 0; i < effect.EmitterCount; i++)
             {
@@ -45,6 +58,21 @@ namespace BrgParticle
                     e.Needs3DTransform || e.UseVelocityOverLifetimeModule || e.UseLimitVelocity ||
                     e.UseForceOverLifetime || e.UseInheritVelocity || e.UseColorBySpeed || e.UseSizeBySpeed ||
                     e.UseCustomData1 || e.UseCustomData2 || e.UseRandomStartColor || e.RateOverDistance > 0 ||
+                    e.ShapeOffset != Vector3.zero || e.ShapeRotation != Vector3.zero ||
+                    e.ShapeScale != Vector3.one || e.ShapeZForward || e.ShapeSphericalDirection > 0f || e.ShapeRandomPosition > 0f ||
+                    e.FlipRotation > 0f || e.FlipAxes != Vector3.zero || e.DragMultiplyBySize || e.DragMultiplyByVelocity ||
+                    e.UseRandomGravityModifier || e.UseRandomSizeOverLifetime || e.UseRandomRotationOverLifetime ||
+                    e.UseRandom3DRotationOverLifetime || e.UseRandomColorOverLifetime ||
+                    !Mathf.Approximately(e.SimulationSpeed, 1f) || e.UseStartColorGradient ||
+                    e.UseRateOverTimeCurve || e.UseStartSizeCurve || e.UseStartSpeedCurve || e.UseStartLifetimeCurve ||
+                    e.UseVelocityOrbitalCurves || e.UseLimitVelocityCurve ||
+                    e.FlipbookRandomRow || e.FlipbookUseFrameCurve || e.FlipbookStaticRandomFrame ||
+                    e.Shape == EmissionShape.Rectangle || e.Shape == EmissionShape.BoxEdge ||
+                    e.ShapeArcMode != ShapeArcMode.Random || Mathf.Abs(e.ShapeRadiusThickness - 1f) > 1e-4f ||
+                    (e.RenderAlignment != ParticleRenderAlignment.Auto && e.RenderAlignment != ParticleRenderAlignment.View) ||
+                    e.Blend == ParticleBlend.Opaque || !e.RenderParticles ||
+                    (e.Trail != null && e.Trail.Mode != ParticleTrailMode.Off && (e.Trail.SizeAffectsWidth || !e.Trail.InheritParticleColor)) ||
+                    (e.Geometry == ParticleGeometry.Mesh && e.Space == ParticleSpace.World) ||
                     automatic && e.MaxParticles < 4096)
                     return;
             }
@@ -172,6 +200,7 @@ namespace BrgParticle
                 if (settings.Space == ParticleSpace.World) gpuFlags |= 2u;
                 if (e.Definition.ConstantColor && e.Definition.ConstantSize && e.Definition.ConstantAngle) gpuFlags |= 4u;
                 if (e.Definition.ConstantTrailWidth && e.Definition.ConstantTrailColor) gpuFlags |= 8u;
+                if (linearColorSpace && settings.ApplyActiveColorSpace) gpuFlags |= 16u;
                 var packed = new GpuEmitter
                 {
                     Origin = birthMatrix.GetColumn(3), AxisX = birthMatrix.GetColumn(0),

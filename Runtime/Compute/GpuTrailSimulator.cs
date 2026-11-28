@@ -108,6 +108,14 @@ namespace BrgParticle.Runtime.Compute
             cmd.SetComputeIntParam(shader, IdRunCapacity, RunCapacity);
         }
 
+        private void SetDimensions(CommandBuffer cmd)
+        {
+            cmd.SetComputeIntParam(shader, IdTrackCount, tracksCount);
+            cmd.SetComputeIntParam(shader, IdPointsPerTrack, samplesPerTrack);
+            cmd.SetComputeIntParam(shader, IdRunsPerTrack, samplesPerTrack / 2);
+            cmd.SetComputeIntParam(shader, IdRunCapacity, RunCapacity);
+        }
+
         public void Prune(GraphicsBuffer state, GraphicsBuffer emitters)
         {
             SetDimensions();
@@ -165,6 +173,24 @@ namespace BrgParticle.Runtime.Compute
             cmd.DispatchCompute(shader, pack, trailDispatchArgs, 0);
         }
 
+        public void RecordPack(CommandBuffer cmd, GraphicsBuffer state, GraphicsBuffer emitters, GraphicsBuffer curves)
+        {
+            SetDimensions(cmd);
+            cmd.SetComputeBufferParam(shader, resetPack, IdTrailCounters, counters);
+            cmd.DispatchCompute(shader, resetPack, 1, 1, 1);
+            cmd.SetComputeBufferParam(shader, pack, IdTracks, tracks);
+            cmd.SetComputeBufferParam(shader, pack, IdPoints, points);
+            cmd.SetComputeBufferParam(shader, pack, IdActiveTracks, activeTracks);
+            cmd.SetComputeBufferParam(shader, pack, IdEmitters, emitters);
+            cmd.SetComputeBufferParam(shader, pack, IdState, state);
+            cmd.SetComputeBufferParam(shader, pack, IdCurves, curves);
+            cmd.SetComputeBufferParam(shader, pack, IdTrailData, RenderData);
+            cmd.SetComputeBufferParam(shader, pack, IdTrackRunCounts, trackRunCounts);
+            cmd.SetComputeBufferParam(shader, pack, IdRunBounds, runBounds);
+            cmd.SetComputeBufferParam(shader, pack, IdTrailCounters, counters);
+            cmd.DispatchCompute(shader, pack, trailDispatchArgs, 0);
+        }
+
         public void PackImmediate(GraphicsBuffer state, GraphicsBuffer emitters, GraphicsBuffer curves)
         {
             SetDimensions();
@@ -189,6 +215,27 @@ namespace BrgParticle.Runtime.Compute
         }
 
         public void RecordCull(ComputeCommandBuffer cmd, ComputeParticleSimulator.View view, GraphicsBuffer emitters,
+            int visibleStride, int argsStride, int groupCount, bool stereo)
+        {
+            SetDimensions(cmd);
+            cmd.SetComputeVectorArrayParam(shader, IdPlanes, view.PlaneVectors);
+            cmd.SetComputeIntParam(shader, IdDisableFrustumRejection, stereo ? 1 : 0);
+            cmd.SetComputeIntParam(shader, IdVisibleStride, visibleStride);
+            cmd.SetComputeIntParam(shader, IdArgsStride, argsStride);
+            cmd.SetComputeIntParam(shader, IdGroupCount, groupCount);
+            cmd.SetComputeBufferParam(shader, cull, IdTrailData, RenderData);
+            cmd.SetComputeBufferParam(shader, cull, IdTracks, tracks);
+            cmd.SetComputeBufferParam(shader, cull, IdActiveTracks, activeTracks);
+            cmd.SetComputeBufferParam(shader, cull, IdTrailCounters, counters);
+            cmd.SetComputeBufferParam(shader, cull, IdEmitters, emitters);
+            cmd.SetComputeBufferParam(shader, cull, IdTrackRunCounts, trackRunCounts);
+            cmd.SetComputeBufferParam(shader, cull, IdRunBounds, runBounds);
+            cmd.SetComputeBufferParam(shader, cull, IdVisible, view.CurrentVisible);
+            cmd.SetComputeBufferParam(shader, cull, IdArgs, view.CurrentArgs);
+            cmd.DispatchCompute(shader, cull, trailDispatchArgs, 0);
+        }
+
+        public void RecordCull(CommandBuffer cmd, ComputeParticleSimulator.View view, GraphicsBuffer emitters,
             int visibleStride, int argsStride, int groupCount, bool stereo)
         {
             SetDimensions(cmd);

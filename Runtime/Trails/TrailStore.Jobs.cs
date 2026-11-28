@@ -101,7 +101,9 @@ namespace BrgParticle
                 WorldSpace = 1 << 0,
                 Tile = 1 << 1,
                 ConstantWidth = 1 << 2,
-                ConstantColor = 1 << 3
+                ConstantColor = 1 << 3,
+                SizeAffectsWidth = 1 << 4,
+                LinearColorSpace = 1 << 5
             }
 
             private struct StripStyle
@@ -150,7 +152,7 @@ namespace BrgParticle
                 }
             }
 
-            private void FillStripStyle(RuntimeEmitter emitter)
+            private void FillStripStyle(RuntimeEmitter emitter, bool linearGpu)
             {
                 var settings = emitter.Settings.Trail;
                 var matrix = emitter.EmitterMatrix;
@@ -161,6 +163,8 @@ namespace BrgParticle
                 if (settings.TextureMode == TrailTextureMode.Tile) flags |= StripStyleFlags.Tile;
                 if (emitter.Definition.ConstantTrailWidth) flags |= StripStyleFlags.ConstantWidth;
                 if (emitter.Definition.ConstantTrailColor) flags |= StripStyleFlags.ConstantColor;
+                if (settings.SizeAffectsWidth) flags |= StripStyleFlags.SizeAffectsWidth;
+                if (linearGpu && emitter.Settings.ApplyActiveColorSpace) flags |= StripStyleFlags.LinearColorSpace;
                 stripStyles[emitter.Slot] = new StripStyle
                 {
                     Matrix = matrix,
@@ -177,7 +181,7 @@ namespace BrgParticle
             }
 
             // Direct-to-GPU-Ring parallel Burst TrailStrip path (ZERO intermediate vertex list, ZERO MemCpy, ZERO main-thread strip loops!).
-            public unsafe DirectStripPreparation PrepareDirectStrips(BrgRegistry renderer, NativeArray<CurveSample> curves)
+            public unsafe DirectStripPreparation PrepareDirectStrips(BrgRegistry renderer, NativeArray<CurveSample> curves, bool linearGpu = false)
             {
                 if (active.Count == 0)
                     return default;
@@ -217,7 +221,12 @@ namespace BrgParticle
                             hasUnpreparedFallback = true;
                             continue;
                         }
-                        var key = new BrgRegistry.DrawKey(emitter.Settings, ParticleGeometry.Trail);
+                        if (!emitter.HasTrailDrawKey)
+                        {
+                            emitter.TrailDrawKey = new BrgRegistry.DrawKey(emitter.Settings, ParticleGeometry.Trail);
+                            emitter.HasTrailDrawKey = true;
+                        }
+                        var key = emitter.TrailDrawKey;
                         if (!directGroupLookup.TryGetValue(key, out groupIdx))
                         {
                             groupIdx = directGroupBuckets.Count;
@@ -225,7 +234,7 @@ namespace BrgParticle
                             directGroupBuckets.Add(new DirectGroupBucket { Key = key, LockedIndex = -1 });
                         }
                         emitterGroupMap[slot] = groupIdx;
-                        FillStripStyle(emitter);
+                        FillStripStyle(emitter, linearGpu);
                     }
                     else
                     {
@@ -379,7 +388,7 @@ namespace BrgParticle
             }
 
             // CPU/Snapshot capture path (used by ParticleWorld.Capture for unit tests & Baker).
-            public StripPreparation PrepareStrips(NativeList<TrailVertex> vertices, NativeArray<CurveSample> curves)
+            public StripPreparation PrepareStrips(NativeList<TrailVertex> vertices, NativeArray<CurveSample> curves, bool linearGpu = false)
             {
                 if (active.Count * slotsPerTrack < MinimumParallelTrailPoints)
                     return default;
@@ -407,7 +416,7 @@ namespace BrgParticle
                     if (emitterStyleStamp[slot] != styleFrameStamp)
                     {
                         emitterStyleStamp[slot] = styleFrameStamp;
-                        FillStripStyle(emitter);
+                        FillStripStyle(emitter, linearGpu);
                     }
                     stripWork.Add(new StripWork
                     {
@@ -456,6 +465,8 @@ namespace BrgParticle
                 bool tile = (style.Flags & StripStyleFlags.Tile) != 0;
                 bool constWidth = (style.Flags & StripStyleFlags.ConstantWidth) != 0;
                 bool constColor = (style.Flags & StripStyleFlags.ConstantColor) != 0;
+                bool sizeAffectsWidth = (style.Flags & StripStyleFlags.SizeAffectsWidth) != 0;
+                bool linearColor = (style.Flags & StripStyleFlags.LinearColorSpace) != 0;
 
                 // Single-pass fast path when U is tiled and width/color are constant.
                 if (tile && constWidth && constColor)
@@ -465,7 +476,6 @@ namespace BrgParticle
                     int start = 0;
                     float3 minimum = new float3(float.PositiveInfinity);
                     float3 maximum = new float3(float.NegativeInfinity);
-                    float extent = style.Width * style.AxisAndMiter.w;
                     float4 colorMul = style.Tint * style.Color;
                     Point previous = default;
                     for (int i = 0; i < work.Count; i++)
@@ -493,10 +503,14 @@ namespace BrgParticle
                         }
                         previous = point;
                         float3 position = worldSpace ? (float3)point.Position : math.transform(style.Matrix, point.Position);
+                        float width = style.Width * (sizeAffectsWidth ? math.max(0f, point.Size) : 1f);
+                        float extent = width * style.AxisAndMiter.w;
                         float4 finalColor = ColorVector(point.Color) * colorMul;
+                        if (linearColor)
+                            finalColor = SimNoise.SrgbToLinearPreserveHdr(finalColor);
                         dstVerts[work.FirstVertex + i] = new TrailVertex
                         {
-                            PositionWidth = new float4(position, style.Width),
+                            PositionWidth = new float4(position, width),
                             ColorRG = SimNoise.PackHalf2(finalColor.x, finalColor.y),
                             ColorBA = SimNoise.PackHalf2(finalColor.z, finalColor.w),
                             U = point.Distance * style.InvTileLength
@@ -585,15 +599,17 @@ namespace BrgParticle
                     float4 finalColor;
                     if (constWidth && constColor)
                     {
-                        width = style.Width;
+                        width = style.Width * (sizeAffectsWidth ? math.max(0f, pt.Size) : 1f);
                         finalColor = ColorVector(pt.Color) * constColorMul;
                     }
                     else
                     {
                         BurstParticleSimulator.SampleTrail(curves, style.Curves, fraction, out float curveW, out float4 curveC);
-                        width = constWidth ? style.Width : math.max(0f, style.BaseHalfWidth * curveW);
+                        width = (constWidth ? style.Width : math.max(0f, style.BaseHalfWidth * curveW)) * (sizeAffectsWidth ? math.max(0f, pt.Size) : 1f);
                         finalColor = ColorVector(pt.Color) * style.Tint * (constColor ? style.Color : curveC);
                     }
+                    if (linearColor)
+                        finalColor = SimNoise.SrgbToLinearPreserveHdr(finalColor);
 
                     float3 position = worldSpace ? (float3)pt.Position : math.transform(style.Matrix, pt.Position);
                     dstVerts[work.FirstVertex + i] = new TrailVertex
@@ -601,7 +617,7 @@ namespace BrgParticle
                         PositionWidth = new float4(position, width),
                         ColorRG = SimNoise.PackHalf2(finalColor.x, finalColor.y),
                         ColorBA = SimNoise.PackHalf2(finalColor.z, finalColor.w),
-                        U = tile ? pt.Distance * style.InvTileLength : fraction
+                        U = tile ? pt.Distance * style.InvTileLength : (1f - fraction)
                     };
                     float ext = width * style.AxisAndMiter.w;
                     minB = math.min(minB, position - ext);

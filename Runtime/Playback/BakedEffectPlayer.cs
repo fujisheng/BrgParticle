@@ -30,6 +30,7 @@ namespace BrgParticle
             var effect = ReserveEffect(options, 0);
             bool useGpu = rendering && clip.SupportsGpuPlayback && options.Backend != ParticleBackend.Burst && GpuBakedPlayer.Supported;
             effect.Baked = new BakedState { Clip = clip, UseGpu = useGpu };
+            activeBakedCount++;
             return effect.Handle;
         }
 
@@ -47,6 +48,8 @@ namespace BrgParticle
 
         partial void TickPlayback(float dt, EffectInstance only)
         {
+            if (activeBakedCount == 0)
+                return;
             foreach (int slot in activeEffects)
             {
                 var effect = effects[slot];
